@@ -1,0 +1,6 @@
+{
+  "name": "LION MINING TRAINING",
+  "description": "Plataforma inteligente online e offline para gestão, consulta, QR Code, visualização 3D e exportação em PDF de treinamentos técnicos para equipamentos pesados de mineração.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

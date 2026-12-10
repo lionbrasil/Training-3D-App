@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Download, Image as ImageIcon, Sparkles, Upload, X } from 'lucide-react';
 import { parseJsonResponseSafe, validateUploadedFile } from '../utils/security';
+import { buildAuthHeaders } from '../services/authService';
 
 interface ImageStudioModalProps {
   initialImage?: string;
@@ -49,7 +50,8 @@ export const ImageStudioModal: React.FC<ImageStudioModalProps> = ({
       const mimeMatch = sourceImage.match(/^data:([^;]+);base64,/);
       const res = await fetch('/api/images/generate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           prompt: prompt.trim(),
           aspectRatio,

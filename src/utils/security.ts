@@ -1,6 +1,35 @@
-import { ContentAccessLevel, UserRole } from '../types/mining';
+import {
+  CanonicalUserRole,
+  ContentAccessLevel,
+  InstructorPermissions,
+  UserRole,
+} from '../types/mining';
 
 const ALLOWED_EXTERNAL_PROTOCOLS = new Set(['http:', 'https:']);
+
+export function normalizeUserRole(role?: string | null): CanonicalUserRole {
+  if (role === 'admin') return 'admin';
+  if (role === 'instructor') return 'instructor';
+  return 'user';
+}
+
+export function canAccessCentralPlatform(role?: string | null): boolean {
+  const norm = normalizeUserRole(role);
+  return norm === 'admin';
+}
+
+export function canInstructorAccessEquipment(
+  role: UserRole | string,
+  equipmentId: string,
+  instructorPermissions?: InstructorPermissions | null
+): boolean {
+  const norm = normalizeUserRole(role);
+  if (norm === 'admin') return true;
+  if (norm !== 'instructor') return false;
+  if (!instructorPermissions) return true;
+  if (instructorPermissions.allEquipmentAccess) return true;
+  return instructorPermissions.allowedEquipmentIds.includes(equipmentId);
+}
 
 export function validateSafeUrl(rawUrl: string): { valid: boolean; normalized: string; reason?: string } {
   const trimmed = rawUrl.trim();
@@ -27,6 +56,7 @@ export function sanitizeTextInput(value: string, maxLength = 2000): string {
 }
 
 export interface RolePermissions {
+  canAccessCentral: boolean;
   canCreateContent: boolean;
   canEditContent: boolean;
   canDeleteContent: boolean;
@@ -45,10 +75,15 @@ export interface RolePermissions {
   canViewRestricted: boolean;
 }
 
-export function getRolePermissions(role: UserRole): RolePermissions {
-  switch (role) {
+export function getRolePermissions(
+  role: UserRole,
+  instructorPermissions?: InstructorPermissions | null
+): RolePermissions {
+  const norm = normalizeUserRole(role);
+  switch (norm) {
     case 'admin':
       return {
+        canAccessCentral: true,
         canCreateContent: true,
         canEditContent: true,
         canDeleteContent: true,
@@ -66,13 +101,14 @@ export function getRolePermissions(role: UserRole): RolePermissions {
         canExportPdf: true,
         canViewRestricted: true,
       };
-    case 'instructor':
+    case 'instructor': {
       return {
-        canCreateContent: true,
-        canEditContent: true,
+        canAccessCentral: false,
+        canCreateContent: false,
+        canEditContent: false,
         canDeleteContent: false,
         canHideContent: false,
-        canManageEquipment: true,
+        canManageEquipment: false,
         canHideEquipment: false,
         canDeleteEquipment: false,
         canManageCategories: false,
@@ -81,13 +117,15 @@ export function getRolePermissions(role: UserRole): RolePermissions {
         canManageAppBranding: false,
         canManageAllContent: false,
         canManageUsers: false,
-        canControlSync: true,
+        canControlSync: false,
         canExportPdf: true,
         canViewRestricted: true,
       };
-    case 'student':
+    }
+    case 'user':
     default:
       return {
+        canAccessCentral: false,
         canCreateContent: false,
         canEditContent: false,
         canDeleteContent: false,
@@ -110,7 +148,8 @@ export function getRolePermissions(role: UserRole): RolePermissions {
 
 export function canAccessContent(role: UserRole, accessLevel: ContentAccessLevel): boolean {
   if (accessLevel === 'public') return true;
-  return role === 'admin' || role === 'instructor';
+  const norm = normalizeUserRole(role);
+  return norm === 'admin' || norm === 'instructor';
 }
 
 const ALLOWED_IMAGE_MIME = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/svg+xml']);

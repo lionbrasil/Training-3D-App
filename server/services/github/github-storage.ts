@@ -9,6 +9,7 @@ import {
   GitHubCommitSummary,
   GitHubConfigStatus,
   GitHubHealthResult,
+  GitHubLibraryCounts,
   GitHubPutResult,
   GitHubStorageConfig,
   GitHubStorageError,
@@ -26,6 +27,15 @@ export const GITHUB_DATA_PATHS = {
   APPS: 'data/records/apps.json',
   CHANGES_HISTORY: 'data/history/changes.json',
   BACKUP_INDEX: 'data/backups/backup-index.json',
+} as const;
+
+export const GITHUB_DATABASE_PATHS = {
+  EQUIPAMENTOS: 'database/equipamentos.json',
+  COMPONENTES: 'database/componentes.json',
+  TREINAMENTOS: 'database/treinamentos.json',
+  BIBLIOTECA_TECNICA: 'database/biblioteca_tecnica.json',
+  DOCUMENTOS: 'database/documentos.json',
+  CATEGORIAS: 'database/categorias.json',
 } as const;
 
 const COLLECTION_TO_PATH: Record<GitHubCollectionName, string> = {
@@ -99,6 +109,171 @@ function mergeRecordArraysByTimestamp(
   }
 
   return Array.from(byId.values());
+}
+
+function sanitizeFolderSegment(raw: string, fallback = 'geral'): string {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/\s+/g, '_')
+    .replace(/[^A-Za-z0-9_.-]/g, '')
+    .slice(0, 48);
+  return cleaned || fallback;
+}
+
+export function extractStructuredComponents(
+  equipment: Record<string, unknown>[] = []
+): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  const seen = new Set<string>();
+  for (const eq of equipment) {
+    if (!eq || typeof eq !== 'object') continue;
+    const eqId = String(eq.id || '');
+    const model = String(eq.model || '');
+    const manufacturer = String(eq.manufacturer || '');
+    const tp = eq.trainingProject as Record<string, unknown> | undefined;
+    const comps = tp && typeof tp.components === 'object' ? (tp.components as Record<string, unknown>) : null;
+    if (!comps) continue;
+
+    for (const [compKey, compVal] of Object.entries(comps)) {
+      if (!compVal || typeof compVal !== 'object') continue;
+      const c = compVal as Record<string, unknown>;
+      const componentId = String(c.componentId || compKey);
+      const uniqueKey = `${eqId}::${componentId}`;
+      if (seen.has(uniqueKey)) continue;
+      seen.add(uniqueKey);
+      out.push({
+        id: uniqueKey,
+        componentId,
+        equipmentId: eqId,
+        manufacturer,
+        equipmentModel: model,
+        name: String(c.name || componentId),
+        technicalCode: String(c.technicalCode || ''),
+        functionDesc: String(c.functionDesc || ''),
+        locationDesc: String(c.locationDesc || ''),
+        inspectionProcedures: String(c.inspectionProcedures || ''),
+        attachmentsCount: Array.isArray(c.attachments) ? c.attachments.length : 0,
+        updatedAt: String(c.updatedAt || eq.updatedAt || ''),
+      });
+    }
+  }
+  return out;
+}
+
+export function extractStructuredDocuments(
+  contents: Record<string, unknown>[] = [],
+  equipment: Record<string, unknown>[] = []
+): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  const seen = new Set<string>();
+
+  for (const content of contents) {
+    if (!content || typeof content !== 'object') continue;
+    const cid = String(content.id || '');
+    if (!cid) continue;
+    const atts = Array.isArray(content.attachments) ? (content.attachments as Record<string, unknown>[]) : [];
+    for (const att of atts) {
+      if (!att || typeof att !== 'object') continue;
+      const docId = `doc-c-${cid}-${String(att.id || att.name || out.length)}`;
+      if (seen.has(docId)) continue;
+      seen.add(docId);
+      out.push({
+        id: docId,
+        title: String(att.name || content.title || 'Documento Técnico'),
+        kind: String(att.kind || 'document'),
+        sourceType: 'training_attachment',
+        contentId: cid,
+        manufacturer: String(content.manufacturer || ''),
+        equipmentModel: String(content.equipmentModel || ''),
+        categoryId: String(content.categoryId || ''),
+        categoryName: String(content.categoryName || ''),
+        mimeType: String(att.mimeType || 'application/pdf'),
+        size: Number(att.size || 0),
+        externalUrl: typeof att.externalUrl === 'string' ? att.externalUrl : undefined,
+        hasOfflineBlob: Boolean(att.dataUrl),
+        accessLevel: String(content.accessLevel || 'public'),
+        updatedAt: String(att.addedAt || content.updatedAt || ''),
+      });
+    }
+
+    if (typeof content.url === 'string' && content.url.trim()) {
+      const linkDocId = `doc-url-${cid}`;
+      if (!seen.has(linkDocId)) {
+        seen.add(linkDocId);
+        out.push({
+          id: linkDocId,
+          title: String(content.title || 'Link Técnico'),
+          kind: 'external_manual',
+          sourceType: 'training_link',
+          contentId: cid,
+          manufacturer: String(content.manufacturer || ''),
+          equipmentModel: String(content.equipmentModel || ''),
+          categoryId: String(content.categoryId || ''),
+          categoryName: String(content.categoryName || ''),
+          externalUrl: content.url.trim(),
+          isOfflineAvailable: Boolean(content.isOfflineAvailable),
+          accessLevel: String(content.accessLevel || 'public'),
+          updatedAt: String(content.updatedAt || ''),
+        });
+      }
+    }
+  }
+
+  for (const eq of equipment) {
+    if (!eq || typeof eq !== 'object') continue;
+    const eqId = String(eq.id || '');
+    const tp = eq.trainingProject as Record<string, unknown> | undefined;
+    const comps = tp && typeof tp.components === 'object' ? (tp.components as Record<string, unknown>) : null;
+    if (!comps) continue;
+    for (const [compKey, compVal] of Object.entries(comps)) {
+      if (!compVal || typeof compVal !== 'object') continue;
+      const c = compVal as Record<string, unknown>;
+      const compAtts = Array.isArray(c.attachments) ? (c.attachments as Record<string, unknown>[]) : [];
+      for (const att of compAtts) {
+        if (!att || typeof att !== 'object') continue;
+        const docId = `doc-comp-${eqId}-${compKey}-${String(att.id || out.length)}`;
+        if (seen.has(docId)) continue;
+        seen.add(docId);
+        out.push({
+          id: docId,
+          title: String(att.title || att.fileName || 'Documento de Componente'),
+          kind: String(att.kind || 'pdf'),
+          sourceType: 'component_attachment',
+          equipmentId: eqId,
+          componentId: String(c.componentId || compKey),
+          manufacturer: String(eq.manufacturer || ''),
+          equipmentModel: String(eq.model || ''),
+          mimeType: String(att.mimeType || ''),
+          size: Number(att.fileSize || 0),
+          externalUrl: typeof att.url === 'string' ? att.url : undefined,
+          hasOfflineBlob: Boolean(att.dataUrl),
+          accessLevel: 'public',
+          updatedAt: String(att.addedAt || eq.updatedAt || ''),
+        });
+      }
+    }
+  }
+
+  return out;
+}
+
+export function computeLibraryCounts(store: {
+  equipment?: Record<string, unknown>[];
+  contents?: Record<string, unknown>[];
+  categories?: Record<string, unknown>[];
+}): GitHubLibraryCounts {
+  const equipment = Array.isArray(store.equipment) ? store.equipment : [];
+  const contents = Array.isArray(store.contents) ? store.contents : [];
+  const categories = Array.isArray(store.categories) ? store.categories : [];
+  const components = extractStructuredComponents(equipment);
+  const documents = extractStructuredDocuments(contents, equipment);
+  return {
+    equipment: equipment.length,
+    components: components.length,
+    trainings: contents.length,
+    documents: documents.length,
+    categories: categories.length,
+  };
 }
 
 export function readGitHubConfigFromEnv(
@@ -334,8 +509,11 @@ export class GitHubStorageService {
       await client.getBranchInfo(branch);
       branchReachable = true;
 
-      const metadata = await client.getJsonFile<Record<string, unknown>>(GITHUB_DATA_PATHS.METADATA);
-      initialized = Boolean(metadata);
+      const [metadata, centralIndex] = await Promise.all([
+        client.getJsonFile<Record<string, unknown>>(GITHUB_DATA_PATHS.METADATA),
+        client.getJsonFile<Record<string, unknown>>(GITHUB_DATABASE_PATHS.BIBLIOTECA_TECNICA),
+      ]);
+      initialized = Boolean(metadata || centralIndex);
       this.lastError = null;
 
       return {
@@ -474,18 +652,21 @@ export class GitHubStorageService {
         path: GITHUB_DATA_PATHS.METADATA,
         payload: {
           appId: 'lion-mining-training',
-          schemaVersion: 1,
+          schemaVersion: 2,
           initializedAt: now,
           updatedAt: now,
           counts: {
-            equipment: (seedStore.equipment || []).length,
-            contents: (seedStore.contents || []).length,
-            categories: (seedStore.categories || []).length,
+            ...computeLibraryCounts(seedStore),
             apps: (seedStore.apps || []).length,
           },
         },
         message: '[lion-mining] init metadata.json',
       },
+      ...this.buildStructuredDatabaseEntries(seedStore, now).map((item) => ({
+        path: item.path,
+        payload: item.payload,
+        message: `[lion-mining] init ${item.path}`,
+      })),
     ];
 
     const createdFiles: string[] = [];
@@ -508,6 +689,152 @@ export class GitHubStorageService {
     }
 
     return { createdFiles, existingFiles, commitShas };
+  }
+
+  private buildStructuredDatabaseEntries(
+    store: StoreSnapshotPayload,
+    now: string
+  ): Array<{ path: string; payload: unknown; message: string }> {
+    const equipment = Array.isArray(store.equipment) ? store.equipment : [];
+    const contents = Array.isArray(store.contents) ? store.contents : [];
+    const categories = Array.isArray(store.categories) ? store.categories : [];
+    const components = extractStructuredComponents(equipment);
+    const documents = extractStructuredDocuments(contents, equipment);
+    const counts = {
+      equipment: equipment.length,
+      components: components.length,
+      trainings: contents.length,
+      documents: documents.length,
+      categories: categories.length,
+    };
+
+    const entries: Array<{ path: string; payload: unknown; message: string }> = [
+      {
+        path: GITHUB_DATABASE_PATHS.EQUIPAMENTOS,
+        payload: { schemaVersion: 1, total: equipment.length, items: equipment },
+        message: `[lion-mining] sync ${GITHUB_DATABASE_PATHS.EQUIPAMENTOS} (${equipment.length})`,
+      },
+      {
+        path: GITHUB_DATABASE_PATHS.COMPONENTES,
+        payload: { schemaVersion: 1, total: components.length, items: components },
+        message: `[lion-mining] sync ${GITHUB_DATABASE_PATHS.COMPONENTES} (${components.length})`,
+      },
+      {
+        path: GITHUB_DATABASE_PATHS.TREINAMENTOS,
+        payload: { schemaVersion: 1, total: contents.length, items: contents },
+        message: `[lion-mining] sync ${GITHUB_DATABASE_PATHS.TREINAMENTOS} (${contents.length})`,
+      },
+      {
+        path: GITHUB_DATABASE_PATHS.DOCUMENTOS,
+        payload: { schemaVersion: 1, total: documents.length, items: documents },
+        message: `[lion-mining] sync ${GITHUB_DATABASE_PATHS.DOCUMENTOS} (${documents.length})`,
+      },
+      {
+        path: GITHUB_DATABASE_PATHS.CATEGORIAS,
+        payload: { schemaVersion: 1, total: categories.length, items: categories },
+        message: `[lion-mining] sync ${GITHUB_DATABASE_PATHS.CATEGORIAS} (${categories.length})`,
+      },
+      {
+        path: GITHUB_DATABASE_PATHS.BIBLIOTECA_TECNICA,
+        payload: {
+          appId: 'lion-mining-training',
+          schemaVersion: 2,
+          sourceOfTruth: 'github',
+          counts,
+          paths: GITHUB_DATABASE_PATHS,
+          equipmentFolders: equipment.map(
+            (eq) => `equipamentos/${sanitizeFolderSegment(String(eq.model || eq.id || 'equipamento'))}/`
+          ),
+          trainingFolders: [
+            'treinamentos/manutencao/',
+            'treinamentos/operacao/',
+            'treinamentos/hidraulica/',
+            'treinamentos/eletrica/',
+          ],
+          documentFolders: [
+            'documentos/manuais/',
+            'documentos/procedimentos/',
+            'documentos/materiais/',
+          ],
+          updatedAt: now,
+        },
+        message: `[lion-mining] sync ${GITHUB_DATABASE_PATHS.BIBLIOTECA_TECNICA}`,
+      },
+    ];
+
+    for (const eq of equipment.slice(0, 40)) {
+      const folderName = sanitizeFolderSegment(String(eq.model || eq.id || 'equipamento'));
+      const modelLower = String(eq.model || '').trim().toLowerCase();
+      const relatedContents = contents.filter(
+        (c) => String(c.equipmentModel || '').trim().toLowerCase() === modelLower
+      );
+      const eqComponents = components.filter((comp) => comp.equipmentId === eq.id);
+      entries.push({
+        path: `equipamentos/${folderName}/index.json`,
+        payload: {
+          equipmentId: eq.id,
+          manufacturer: eq.manufacturer,
+          model: eq.model,
+          category: eq.category,
+          componentsCount: eqComponents.length,
+          trainingIds: relatedContents.map((c) => c.id),
+          components: eqComponents,
+        },
+        message: `[lion-mining] sync equipamentos/${folderName}/index.json`,
+      });
+    }
+
+    const trainingFolderBuckets: Array<{ folder: string; matchers: string[] }> = [
+      { folder: 'manutencao', matchers: ['manut', 'prevent', 'inspec', 'diagnost'] },
+      { folder: 'operacao', matchers: ['operac', 'seguranca', 'video', 'manual'] },
+      { folder: 'hidraulica', matchers: ['hidraul'] },
+      { folder: 'eletrica', matchers: ['eletr', 'sensor', 'ecm', 'can'] },
+    ];
+    for (const bucket of trainingFolderBuckets) {
+      const matched = contents.filter((c) => {
+        const text = `${String(c.categoryName || '')} ${String(c.subcategory || '')} ${String(c.title || '')}`.toLowerCase();
+        return bucket.matchers.some((m) => text.includes(m));
+      });
+      entries.push({
+        path: `treinamentos/${bucket.folder}/index.json`,
+        payload: {
+          area: bucket.folder,
+          total: matched.length,
+          items: matched.map((c) => ({
+            id: c.id,
+            title: c.title,
+            manufacturer: c.manufacturer,
+            equipmentModel: c.equipmentModel,
+            categoryId: c.categoryId,
+            updatedAt: c.updatedAt,
+          })),
+        },
+        message: `[lion-mining] sync treinamentos/${bucket.folder}/index.json`,
+      });
+    }
+
+    const docBuckets: Array<{ folder: string; matchers: string[] }> = [
+      { folder: 'manuais', matchers: ['manual', 'external_manual', 'pdf'] },
+      { folder: 'procedimentos', matchers: ['inspection', 'checklist', 'diagram', 'proced'] },
+      { folder: 'materiais', matchers: ['presentation', 'image', 'video', 'document'] },
+    ];
+    for (const bucket of docBuckets) {
+      const matched = documents.filter((d) => {
+        const text = `${String(d.kind || '')} ${String(d.title || '')} ${String(d.categoryName || '')}`.toLowerCase();
+        return bucket.matchers.some((m) => text.includes(m));
+      });
+      entries.push({
+        path: `documentos/${bucket.folder}/index.json`,
+        payload: {
+          folder: bucket.folder,
+          total: matched.length,
+          items: matched,
+        },
+        message: `[lion-mining] sync documentos/${bucket.folder}/index.json`,
+      });
+    }
+
+    return entries;
   }
 
   public async list(collection: GitHubCollectionName): Promise<Record<string, unknown>[]> {
@@ -703,23 +1030,46 @@ export class GitHubStorageService {
 
   public async pullStore(): Promise<StoreSnapshotPayload | null> {
     this.requireClient();
-    const [config, settings, equipmentDoc, contentsDoc, categoriesDoc, appsDoc] =
-      await Promise.all([
-        this.read<Record<string, unknown>>(GITHUB_DATA_PATHS.CONFIGURATION),
-        this.read<{ deletedEntries?: DeletedTombstone[]; updatedAt?: string }>(
-          GITHUB_DATA_PATHS.SETTINGS
-        ),
-        this.read<{ items?: Record<string, unknown>[] }>(GITHUB_DATA_PATHS.EQUIPMENT),
-        this.read<{ items?: Record<string, unknown>[] }>(GITHUB_DATA_PATHS.CONTENTS),
-        this.read<{ items?: Record<string, unknown>[] }>(GITHUB_DATA_PATHS.CATEGORIES),
-        this.read<{
-          items?: Record<string, unknown>[];
-          accessLogs?: Record<string, unknown>[];
-        }>(GITHUB_DATA_PATHS.APPS),
-      ]);
+    const [
+      config,
+      settings,
+      equipmentDoc,
+      contentsDoc,
+      categoriesDoc,
+      appsDoc,
+      dbEquipamentosDoc,
+      dbTreinamentosDoc,
+      dbCategoriasDoc,
+      dbBibliotecaDoc,
+    ] = await Promise.all([
+      this.read<Record<string, unknown>>(GITHUB_DATA_PATHS.CONFIGURATION),
+      this.read<{ deletedEntries?: DeletedTombstone[]; updatedAt?: string }>(
+        GITHUB_DATA_PATHS.SETTINGS
+      ),
+      this.read<{ items?: Record<string, unknown>[] }>(GITHUB_DATA_PATHS.EQUIPMENT),
+      this.read<{ items?: Record<string, unknown>[] }>(GITHUB_DATA_PATHS.CONTENTS),
+      this.read<{ items?: Record<string, unknown>[] }>(GITHUB_DATA_PATHS.CATEGORIES),
+      this.read<{
+        items?: Record<string, unknown>[];
+        accessLogs?: Record<string, unknown>[];
+      }>(GITHUB_DATA_PATHS.APPS),
+      this.read<{ items?: Record<string, unknown>[] }>(GITHUB_DATABASE_PATHS.EQUIPAMENTOS),
+      this.read<{ items?: Record<string, unknown>[] }>(GITHUB_DATABASE_PATHS.TREINAMENTOS),
+      this.read<{ items?: Record<string, unknown>[] }>(GITHUB_DATABASE_PATHS.CATEGORIAS),
+      this.read<{ updatedAt?: string }>(GITHUB_DATABASE_PATHS.BIBLIOTECA_TECNICA),
+    ]);
 
     const hasAnyData = Boolean(
-      equipmentDoc || contentsDoc || categoriesDoc || appsDoc || config || settings
+      equipmentDoc ||
+        contentsDoc ||
+        categoriesDoc ||
+        appsDoc ||
+        config ||
+        settings ||
+        dbEquipamentosDoc ||
+        dbTreinamentosDoc ||
+        dbCategoriasDoc ||
+        dbBibliotecaDoc
     );
     if (!hasAnyData) {
       return null;
@@ -728,17 +1078,34 @@ export class GitHubStorageService {
     const deletedEntries = Array.isArray(settings?.deletedEntries) ? settings.deletedEntries : [];
     const deletedIds = deletedEntries.map((d) => d.id);
 
+    const mergedEquipment = mergeRecordArraysByTimestamp(
+      Array.isArray(equipmentDoc?.items) ? equipmentDoc.items : [],
+      Array.isArray(dbEquipamentosDoc?.items) ? dbEquipamentosDoc.items : [],
+      deletedEntries
+    );
+    const mergedContents = mergeRecordArraysByTimestamp(
+      Array.isArray(contentsDoc?.items) ? contentsDoc.items : [],
+      Array.isArray(dbTreinamentosDoc?.items) ? dbTreinamentosDoc.items : [],
+      deletedEntries
+    );
+    const mergedCategories = mergeRecordArraysByTimestamp(
+      Array.isArray(categoriesDoc?.items) ? categoriesDoc.items : [],
+      Array.isArray(dbCategoriasDoc?.items) ? dbCategoriasDoc.items : [],
+      deletedEntries
+    );
+
     return {
-      contents: Array.isArray(contentsDoc?.items) ? contentsDoc.items : [],
-      equipment: Array.isArray(equipmentDoc?.items) ? equipmentDoc.items : [],
-      categories: Array.isArray(categoriesDoc?.items) ? categoriesDoc.items : [],
+      contents: mergedContents,
+      equipment: mergedEquipment,
+      categories: mergedCategories,
       apps: Array.isArray(appsDoc?.items) ? appsDoc.items : [],
       appAccessLogs: Array.isArray(appsDoc?.accessLogs) ? appsDoc.accessLogs : [],
       auditLogs: [],
       appCustomization: config || undefined,
       deletedIds,
       deletedEntries,
-      lastSyncedAt: settings?.updatedAt || new Date().toISOString(),
+      lastSyncedAt:
+        dbBibliotecaDoc?.updatedAt || settings?.updatedAt || new Date().toISOString(),
     };
   }
 
@@ -775,7 +1142,16 @@ export class GitHubStorageService {
       localStore.apps || [],
       mergedTombstones
     ).map((appRec) => {
-      const { accessPinInput: _drop, ...safe } = appRec;
+      const {
+        accessPinInput: _dropInput,
+        accessPinHash: _dropHash,
+        accessPinSalt: _dropSalt,
+        hasAccessPin: _dropHasPin,
+        ...safe
+      } = appRec as Record<string, unknown>;
+      if (safe.accessMode === 'restricted') {
+        safe.accessMode = 'public';
+      }
       return safe;
     });
 
@@ -845,17 +1221,35 @@ export class GitHubStorageService {
       '[lion-mining] sync settings & tombstones'
     );
 
+    const structuredSnapshot: StoreSnapshotPayload = {
+      contents: mergedContents,
+      equipment: mergedEquipment,
+      categories: mergedCategories,
+      apps: mergedApps,
+      appAccessLogs: mergedAccessLogs,
+      auditLogs: localStore.auditLogs || [],
+      appCustomization: mergedConfig,
+      deletedIds: mergedTombstones.map((d) => d.id),
+      deletedEntries: mergedTombstones,
+      lastSyncedAt: now,
+    };
+
+    const structuredEntries = this.buildStructuredDatabaseEntries(structuredSnapshot, now);
+    for (const entry of structuredEntries) {
+      await writeStep(entry.path, entry.payload, entry.message);
+    }
+
+    const counts = computeLibraryCounts(structuredSnapshot);
+
     if (updatedFiles.length > 0) {
       await writeStep(
         GITHUB_DATA_PATHS.METADATA,
         {
           appId: 'lion-mining-training',
-          schemaVersion: 1,
+          schemaVersion: 2,
           updatedAt: now,
           counts: {
-            equipment: mergedEquipment.length,
-            contents: mergedContents.length,
-            categories: mergedCategories.length,
+            ...counts,
             apps: mergedApps.length,
           },
         },
@@ -891,6 +1285,7 @@ export class GitHubStorageService {
         updatedFiles,
         commitShas,
         lastSyncedAt: now,
+        counts,
       },
     };
   }
@@ -911,7 +1306,16 @@ export class GitHubStorageService {
     const backupPath = `data/backups/${backupId}.json`;
 
     const cleanApps = (store.apps || []).map((a) => {
-      const { accessPinInput: _drop, ...safe } = a;
+      const {
+        accessPinInput: _dropInput,
+        accessPinHash: _dropHash,
+        accessPinSalt: _dropSalt,
+        hasAccessPin: _dropHasPin,
+        ...safe
+      } = a as Record<string, unknown>;
+      if (safe.accessMode === 'restricted') {
+        safe.accessMode = 'public';
+      }
       return safe;
     });
 

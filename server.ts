@@ -6,7 +6,28 @@ import http from 'http';
 import path from 'path';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
-import { githubStorageService } from './server/services/github/github-storage';
+import {
+  computeLibraryCounts,
+  githubStorageService,
+} from './server/services/github/github-storage';
+import {
+  CanonicalRole,
+  defaultInstructorPermissions,
+  hasAnyAdmin,
+  InstructorPermissions,
+  isInitialAdminEmail,
+  loadAuthStore,
+  normalizeCanonicalRole,
+  sanitizeInstructorPermissions,
+  sanitizeUserForClient,
+  saveAuthStore,
+  ServerUserRecord,
+  signAppScopeToken,
+  signSessionToken,
+  verifyAppScopeToken,
+  verifyFirebaseIdToken,
+  verifySessionToken,
+} from './server/services/auth/authService';
 import {
   DeletedTombstone,
   GitHubBackupMetadata,
@@ -17,10 +38,20 @@ import {
 } from './server/services/github/types';
 
 const PORT = Number(process.env.PORT) || 3000;
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const ASSETS_3D_DIR = path.join(DATA_DIR, 'assets3d');
-const LOCAL_BACKUPS_DIR = path.join(DATA_DIR, 'backups');
-const STORE_PATH = path.join(DATA_DIR, 'lion_mining_store.json');
+function getDataDir(): string {
+  return process.env.LION_DATA_DIR?.trim()
+    ? path.resolve(process.env.LION_DATA_DIR.trim())
+    : path.resolve(process.cwd(), 'data');
+}
+function getAssets3DDir(): string {
+  return path.join(getDataDir(), 'assets3d');
+}
+function getLocalBackupsDir(): string {
+  return path.join(getDataDir(), 'backups');
+}
+function getStorePath(): string {
+  return path.join(getDataDir(), 'lion_mining_store.json');
+}
 
 const ALLOWED_3D_ASSET_EXTS = new Set(['.glb', '.gltf', '.stl', '.obj', '.pdf', '.png', '.jpg', '.jpeg', '.webp']);
 const ALLOWED_AI_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
@@ -168,8 +199,9 @@ function isStoreEffectivelyEmpty(store: StoreData): boolean {
 }
 
 function createLocalBackupSnapshot(store: StoreData, label: string, actor: string): GitHubBackupMetadata {
-  if (!fs.existsSync(LOCAL_BACKUPS_DIR)) {
-    fs.mkdirSync(LOCAL_BACKUPS_DIR, { recursive: true });
+  const backupsDir = getLocalBackupsDir();
+  if (!fs.existsSync(backupsDir)) {
+    fs.mkdirSync(backupsDir, { recursive: true });
   }
   const now = new Date().toISOString();
   const safeSlug = String(label || 'backup')
@@ -178,10 +210,7 @@ function createLocalBackupSnapshot(store: StoreData, label: string, actor: strin
     .replace(/^-+|-+$/g, '')
     .slice(0, 28) || 'local';
   const id = `loc-${Date.now()}-${safeSlug}`;
-  const cleanApps = store.apps.map((a) => {
-    const { accessPinInput: _drop, ...safe } = a;
-    return safe;
-  });
+  const cleanApps = store.apps.map((a) => sanitizeAppForClient(a));
   const snapshot: GitHubBackupSnapshot = {
     id,
     label: String(label || 'Backup Local').slice(0, 80),
@@ -202,8 +231,8 @@ function createLocalBackupSnapshot(store: StoreData, label: string, actor: strin
       lastSyncedAt: now,
     },
   };
-  const target = path.resolve(LOCAL_BACKUPS_DIR, `${id}.json`);
-  if (!target.startsWith(LOCAL_BACKUPS_DIR + path.sep)) {
+  const target = path.resolve(backupsDir, `${id}.json`);
+  if (!target.startsWith(backupsDir + path.sep)) {
     throw new Error('Caminho de backup local inválido.');
   }
   fs.writeFileSync(target, JSON.stringify(snapshot, null, 2), 'utf8');
@@ -218,12 +247,13 @@ function createLocalBackupSnapshot(store: StoreData, label: string, actor: strin
 }
 
 function listLocalBackupSnapshots(): GitHubBackupMetadata[] {
-  if (!fs.existsSync(LOCAL_BACKUPS_DIR)) return [];
-  const files = fs.readdirSync(LOCAL_BACKUPS_DIR).filter((f) => f.endsWith('.json'));
+  const backupsDir = getLocalBackupsDir();
+  if (!fs.existsSync(backupsDir)) return [];
+  const files = fs.readdirSync(backupsDir).filter((f) => f.endsWith('.json'));
   const items: GitHubBackupMetadata[] = [];
   for (const file of files) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(path.join(LOCAL_BACKUPS_DIR, file), 'utf8')) as Partial<GitHubBackupSnapshot>;
+      const parsed = JSON.parse(fs.readFileSync(path.join(backupsDir, file), 'utf8')) as Partial<GitHubBackupSnapshot>;
       if (parsed && typeof parsed.id === 'string' && parsed.counts) {
         items.push({
           id: parsed.id,
@@ -242,9 +272,10 @@ function listLocalBackupSnapshots(): GitHubBackupMetadata[] {
 }
 
 function readLocalBackupSnapshot(backupId: string): GitHubBackupSnapshot | null {
+  const backupsDir = getLocalBackupsDir();
   if (!/^[A-Za-z0-9_-]{3,80}$/.test(backupId)) return null;
-  const target = path.resolve(LOCAL_BACKUPS_DIR, `${backupId}.json`);
-  if (!target.startsWith(LOCAL_BACKUPS_DIR + path.sep) || !fs.existsSync(target)) {
+  const target = path.resolve(backupsDir, `${backupId}.json`);
+  if (!target.startsWith(backupsDir + path.sep) || !fs.existsSync(target)) {
     return null;
   }
   try {
@@ -255,35 +286,26 @@ function readLocalBackupSnapshot(backupId: string): GitHubBackupSnapshot | null 
 }
 
 function sanitizeAppForClient(record: Record<string, unknown>): Record<string, unknown> {
-  const { accessPinHash, accessPinSalt, accessPinInput: _pinInput, ...rest } = record;
+  const {
+    accessPinHash: _h,
+    accessPinSalt: _s,
+    accessPinInput: _pinInput,
+    hasAccessPin: _hasPin,
+    ...rest
+  } = record;
   return {
     ...rest,
-    hasAccessPin: Boolean(accessPinHash && accessPinSalt) || Boolean(record.hasAccessPin),
+    accessMode: rest.accessMode === 'restricted' ? 'public' : (rest.accessMode || 'public'),
   };
 }
 
-function hashAppPin(pin: string): { salt: string; hash: string } {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const hash = crypto.scryptSync(pin, salt, 64).toString('hex');
-  return { salt, hash };
-}
-
-function verifyAppPinHash(pin: string, salt: string, hash: string): boolean {
-  try {
-    const derived = crypto.scryptSync(pin, salt, 64);
-    const stored = Buffer.from(hash, 'hex');
-    if (derived.length !== stored.length) return false;
-    return crypto.timingSafeEqual(derived, stored);
-  } catch {
-    return false;
-  }
-}
-
 function ensureStore(): StoreData {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+  const dataDir = getDataDir();
+  const storePath = getStorePath();
+  if (!fs.existsSync(dataDir)) {
+    fs.mkdirSync(dataDir, { recursive: true });
   }
-  if (!fs.existsSync(STORE_PATH)) {
+  if (!fs.existsSync(storePath)) {
     const empty: StoreData = {
       contents: [],
       equipment: [],
@@ -295,22 +317,25 @@ function ensureStore(): StoreData {
       deletedEntries: [],
       lastSyncedAt: new Date().toISOString(),
     };
-    fs.writeFileSync(STORE_PATH, JSON.stringify(empty, null, 2), 'utf8');
+    fs.writeFileSync(storePath, JSON.stringify(empty, null, 2), 'utf8');
     return empty;
   }
   try {
-    const raw = fs.readFileSync(STORE_PATH, 'utf8');
+    const raw = fs.readFileSync(storePath, 'utf8');
     const parsed = JSON.parse(raw) as Partial<StoreData>;
     const deletedEntries = mergeDeletedEntries(
       Array.isArray(parsed.deletedEntries) ? parsed.deletedEntries : [],
       Array.isArray(parsed.deletedIds) ? parsed.deletedIds : []
     );
+    const cleanedApps = Array.isArray(parsed.apps)
+      ? parsed.apps.map((a) => sanitizeAppForClient(a as Record<string, unknown>))
+      : [];
     return {
       contents: Array.isArray(parsed.contents) ? parsed.contents : [],
       equipment: Array.isArray(parsed.equipment) ? parsed.equipment : [],
       categories: Array.isArray(parsed.categories) ? parsed.categories : [],
       auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
-      apps: Array.isArray(parsed.apps) ? parsed.apps : [],
+      apps: cleanedApps,
       appAccessLogs: Array.isArray(parsed.appAccessLogs) ? parsed.appAccessLogs : [],
       appCustomization:
         parsed.appCustomization && typeof parsed.appCustomization === 'object'
@@ -336,8 +361,10 @@ function ensureStore(): StoreData {
 }
 
 function writeStore(data: StoreData): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+  const dataDir = getDataDir();
+  const storePath = getStorePath();
+  if (!fs.existsSync(dataDir)) {
+    fs.mkdirSync(dataDir, { recursive: true });
   }
   const normalizedDeleted = mergeDeletedEntries(data.deletedEntries, data.deletedIds);
   const cleanPayload: StoreData = {
@@ -345,9 +372,9 @@ function writeStore(data: StoreData): void {
     deletedEntries: normalizedDeleted,
     deletedIds: normalizedDeleted.map((d) => d.id),
   };
-  const tmpPath = `${STORE_PATH}.tmp`;
+  const tmpPath = `${storePath}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(cleanPayload, null, 2), 'utf8');
-  fs.renameSync(tmpPath, STORE_PATH);
+  fs.renameSync(tmpPath, storePath);
 }
 
 function classifyGeminiError(error: unknown): {
@@ -499,7 +526,383 @@ function getGenAIClient(): GoogleGenAI {
   });
 }
 
-async function startServer() {
+interface AuthenticatedRequest extends express.Request {
+  authUser?: ServerUserRecord;
+}
+
+function getInstructorScope(user: ServerUserRecord): InstructorPermissions {
+  return user.instructorPermissions || defaultInstructorPermissions();
+}
+
+const SESSION_COOKIE_NAME = 'lion_session';
+
+function parseCookieValue(req: express.Request, name: string): string {
+  const rawCookie = req.headers.cookie;
+  if (!rawCookie || typeof rawCookie !== 'string') return '';
+  for (const part of rawCookie.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      const val = part.slice(idx + 1).trim();
+      try {
+        return decodeURIComponent(val);
+      } catch {
+        return val;
+      }
+    }
+  }
+  return '';
+}
+
+function isHttpsRequest(req: express.Request): boolean {
+  if (req.secure) return true;
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return proto === 'https';
+}
+
+function setSessionCookie(req: express.Request, res: express.Response, token: string): void {
+  const https = isHttpsRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=43200',
+    https ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (https) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: express.Request, res: express.Response): void {
+  const https = isHttpsRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+    https ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (https) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function extractRequestToken(req: express.Request): string {
+  const authHeader = req.header('authorization') || '';
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  const cookieToken = parseCookieValue(req, SESSION_COOKIE_NAME);
+  if (cookieToken) {
+    return cookieToken;
+  }
+  const queryToken = typeof req.query.sessionToken === 'string' ? req.query.sessionToken.trim() : '';
+  return queryToken;
+}
+
+function resolveRequestUser(req: express.Request): ServerUserRecord | null {
+  const token = extractRequestToken(req);
+  if (!token) return null;
+  const payload = verifySessionToken(token);
+  if (!payload) return null;
+  const authStore = loadAuthStore();
+  const user = authStore.users.find((u) => u.id === payload.sub && u.active);
+  return user || null;
+}
+
+function requireAuth(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction): void {
+  const user = resolveRequestUser(req);
+  if (!user) {
+    res.status(401).json({
+      ok: false,
+      code: 'AUTH_REQUIRED',
+      error: 'Autenticação necessária para acessar este recurso.',
+    });
+    return;
+  }
+  req.authUser = user;
+  next();
+}
+
+function requireCentralAccess(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction): void {
+  const user = resolveRequestUser(req);
+  if (!user) {
+    res.status(401).json({
+      ok: false,
+      code: 'AUTH_REQUIRED',
+      error: 'Autenticação sem senha exclusiva do Administrador necessária para a plataforma central.',
+    });
+    return;
+  }
+  if (user.role !== 'admin') {
+    res.status(403).json({
+      ok: false,
+      code: 'CENTRAL_FORBIDDEN',
+      error: 'Acesso negado: a plataforma central é exclusiva do Administrador. Visitantes e Alunos acessam somente os aplicativos publicados.',
+    });
+    return;
+  }
+  req.authUser = user;
+  next();
+}
+
+function requireAdminOnly(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction): void {
+  const user = resolveRequestUser(req);
+  if (!user) {
+    res.status(401).json({
+      ok: false,
+      code: 'AUTH_REQUIRED',
+      error: 'Autenticação obrigatória.',
+    });
+    return;
+  }
+  if (user.role !== 'admin') {
+    res.status(403).json({
+      ok: false,
+      code: 'ADMIN_ONLY',
+      error: 'Acesso negado: operação exclusiva do perfil ADMINISTRADOR.',
+    });
+    return;
+  }
+  req.authUser = user;
+  next();
+}
+
+function canUserAccessEquipment(user: ServerUserRecord, equipmentId: string): boolean {
+  if (user.role === 'admin') return true;
+  if (user.role !== 'instructor') return false;
+  const perms = getInstructorScope(user);
+  if (perms.allEquipmentAccess) return true;
+  return perms.allowedEquipmentIds.includes(equipmentId);
+}
+
+function buildPublicationCode(
+  targetLabel: string,
+  targetId: string,
+  existingApps: Record<string, unknown>[],
+  preferredCode?: unknown
+): string {
+  if (typeof preferredCode === 'string' && /^APP_[A-Z0-9_-]{2,40}$/.test(preferredCode.trim().toUpperCase())) {
+    return preferredCode.trim().toUpperCase();
+  }
+  const tokenBase = (targetLabel || targetId || 'ITEM')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '')
+    .slice(0, 12) || 'ITEM';
+  let seq = 1;
+  const used = new Set(existingApps.map((a) => String(a.publicationCode || '').toUpperCase()));
+  while (seq < 9999) {
+    const candidate = `APP_${tokenBase}_${String(seq).padStart(3, '0')}`;
+    if (!used.has(candidate)) return candidate;
+    seq += 1;
+  }
+  return `APP_${tokenBase}_${Date.now().toString().slice(-4)}`;
+}
+
+function extractAssetFilenameFromUrl(raw: string): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const idx = raw.indexOf('/api/assets3d/');
+  if (idx < 0) return null;
+  const after = raw.slice(idx + '/api/assets3d/'.length).split('?')[0].split('#')[0];
+  if (!after) return null;
+  try {
+    return sanitizeAssetFilename(decodeURIComponent(after));
+  } catch {
+    return sanitizeAssetFilename(after);
+  }
+}
+
+function collectAssetFilesFromValue(val: unknown, out: Set<string>, depth = 0): void {
+  if (depth > 14 || val === null || val === undefined) return;
+  if (typeof val === 'string') {
+    const name = extractAssetFilenameFromUrl(val);
+    if (name) out.add(name);
+    return;
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) collectAssetFilesFromValue(item, out, depth + 1);
+    return;
+  }
+  if (typeof val === 'object') {
+    for (const v of Object.values(val as Record<string, unknown>)) {
+      collectAssetFilesFromValue(v, out, depth + 1);
+    }
+  }
+}
+
+function isAppExpired(appRec: Record<string, unknown>): boolean {
+  if (typeof appRec.expiresAt !== 'string' || !appRec.expiresAt.trim()) return false;
+  const expiry = Date.parse(appRec.expiresAt);
+  return !Number.isNaN(expiry) && Date.now() > expiry;
+}
+
+function isSyntheticSystemPrototype(appRec: Record<string, unknown>): boolean {
+  return (
+    String(appRec.id || '') === 'app-prototype-ex1200-7' &&
+    String(appRec.createdBy || '').trim() === 'Sistema (Protótipo Padrão)' &&
+    String(appRec.ownerRole || '').trim() !== 'admin'
+  );
+}
+
+function isAppCreatedByAdmin(
+  appRec: Record<string, unknown>,
+  authStore = loadAuthStore()
+): boolean {
+  if (isSyntheticSystemPrototype(appRec)) return false;
+  if (String(appRec.ownerRole || '').trim() === 'admin') return true;
+  const ownerId = String(appRec.ownerId || '').trim();
+  if (ownerId) {
+    const owner = authStore.users.find((u) => u.id === ownerId);
+    if (owner) return owner.role === 'admin';
+  }
+  const createdBy = String(appRec.createdBy || '').trim().toLowerCase();
+  if (createdBy && !ownerId) {
+    return authStore.users.some(
+      (u) => u.role === 'admin' && u.name.trim().toLowerCase() === createdBy
+    );
+  }
+  return false;
+}
+
+function resolveUniqueSlug(
+  baseSlug: string,
+  appId: string,
+  existingApps: Record<string, unknown>[]
+): string {
+  const taken = new Set(
+    existingApps
+      .filter((a) => String(a.id || '') !== appId)
+      .map((a) => String(a.slug || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+  if (!taken.has(baseSlug)) return baseSlug;
+  let seq = 2;
+  while (seq < 999) {
+    const suffix = `-${seq}`;
+    const candidate = `${baseSlug.slice(0, Math.max(1, 48 - suffix.length))}${suffix}`;
+    if (!taken.has(candidate)) return candidate;
+    seq += 1;
+  }
+  return `${baseSlug.slice(0, 38)}-${Date.now().toString().slice(-6)}`;
+}
+
+function sanitizePublicAppSummary(record: Record<string, unknown>): Record<string, unknown> {
+  return {
+    id: record.id,
+    slug: record.slug,
+    publicationCode: record.publicationCode,
+    scopeType: record.scopeType,
+    targetId: record.targetId,
+    targetLabel: record.targetLabel,
+    appName: record.appName,
+    shortName: record.shortName,
+    subtitle: record.subtitle,
+    description: record.description,
+    accentColor: record.accentColor,
+    themeColor: record.themeColor,
+    iconUrl: record.iconUrl,
+    bannerImageUrl: record.bannerImageUrl,
+    accessMode: record.accessMode === 'restricted' ? 'public' : (record.accessMode || 'public'),
+    version: record.version || 1,
+    createdBy: record.createdBy,
+    ownerRole: record.ownerRole || 'admin',
+    updatedAt: record.updatedAt,
+  };
+}
+
+function filterIsolatedEquipment(
+  rawEq: Record<string, unknown>,
+  appRec: Record<string, unknown>
+): Record<string, unknown> {
+  const eq = stripDangerousKeys(JSON.parse(JSON.stringify(rawEq)) as Record<string, unknown>);
+  const eqData = (appRec.selectedEquipmentData && typeof appRec.selectedEquipmentData === 'object'
+    ? appRec.selectedEquipmentData
+    : {}) as Record<string, unknown>;
+  const allowedSpecFields = Array.isArray(eqData.specFields)
+    ? new Set(eqData.specFields.map(String))
+    : null;
+
+  if (allowedSpecFields) {
+    for (const field of ['operatingWeight', 'enginePower', 'bucketOrPayload', 'hydraulicPressure']) {
+      if (!allowedSpecFields.has(field)) {
+        eq[field] = '';
+      }
+    }
+  }
+  if (eqData.includeDescription === false) {
+    eq.description = '';
+  }
+  if (eqData.includePhoto === false) {
+    eq.image = '';
+  }
+
+  if (eqData.include3DModel === false) {
+    eq.model3DAssets = [];
+    eq.active3DAssetId = undefined;
+  } else if (Array.isArray(eq.model3DAssets)) {
+    const allowedAssetIds = Array.isArray(eqData.selected3DAssetIds)
+      ? new Set(eqData.selected3DAssetIds.map(String))
+      : null;
+    if (allowedAssetIds && allowedAssetIds.size > 0) {
+      eq.model3DAssets = (eq.model3DAssets as Record<string, unknown>[]).filter((a) =>
+        allowedAssetIds.has(String(a.id || ''))
+      );
+      if (eq.active3DAssetId && !allowedAssetIds.has(String(eq.active3DAssetId))) {
+        const firstAsset = (eq.model3DAssets as Record<string, unknown>[])[0];
+        eq.active3DAssetId = firstAsset ? firstAsset.id : undefined;
+      }
+    }
+  }
+
+  const allowedComponentIds = Array.isArray(appRec.allowedComponentIds)
+    ? new Set((appRec.allowedComponentIds as unknown[]).map(String))
+    : null;
+  const allowedAttachmentIds = Array.isArray(appRec.allowedAttachmentIds)
+    ? new Set((appRec.allowedAttachmentIds as unknown[]).map(String))
+    : null;
+
+  if (eq.trainingProject && typeof eq.trainingProject === 'object') {
+    const tp = eq.trainingProject as Record<string, unknown>;
+    if (tp.components && typeof tp.components === 'object') {
+      const nextComponents: Record<string, unknown> = {};
+      for (const [compKey, compVal] of Object.entries(tp.components as Record<string, unknown>)) {
+        if (!compVal || typeof compVal !== 'object') continue;
+        const compObj = { ...(compVal as Record<string, unknown>) };
+        const compId = String(compObj.componentId || compKey);
+        if (
+          allowedComponentIds &&
+          allowedComponentIds.size > 0 &&
+          !allowedComponentIds.has(compKey) &&
+          !allowedComponentIds.has(compId)
+        ) {
+          continue;
+        }
+        if (allowedAttachmentIds && allowedAttachmentIds.size > 0 && Array.isArray(compObj.attachments)) {
+          compObj.attachments = (compObj.attachments as Record<string, unknown>[]).filter((att) =>
+            allowedAttachmentIds.has(String(att.id || ''))
+          );
+        }
+        nextComponents[compKey] = compObj;
+      }
+      tp.components = nextComponents;
+    }
+    if (Array.isArray(tp.annotations) && allowedAttachmentIds && allowedAttachmentIds.size > 0) {
+      tp.annotations = (tp.annotations as Record<string, unknown>[]).map((ann) => {
+        if (!Array.isArray(ann.attachments)) return ann;
+        return {
+          ...ann,
+          attachments: (ann.attachments as Record<string, unknown>[]).filter((att) =>
+            allowedAttachmentIds.has(String(att.id || ''))
+          ),
+        };
+      });
+    }
+  }
+
+  return eq;
+}
+
+export function createApiApp(): express.Express {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
@@ -512,11 +915,10 @@ async function startServer() {
 
   app.use(express.json({ limit: '50mb' }));
 
-  const pinVerifyLimiter = createRateLimiter({
+  const authLimiter = createRateLimiter({
     windowMs: 5 * 60 * 1000,
-    maxRequests: 10,
-    message: 'Muitas tentativas de PIN. Aguarde alguns minutos antes de tentar novamente.',
-    keyFn: (req) => `${req.ip || 'unknown'}:${String(req.params.id || '')}`,
+    maxRequests: 35,
+    message: 'Muitas tentativas de autenticação em sequência. Aguarde alguns minutos.',
   });
 
   const aiEndpointLimiter = createRateLimiter({
@@ -535,6 +937,229 @@ async function startServer() {
     res.json({ ok: true, service: 'lion-mining-training', timestamp: new Date().toISOString() });
   });
 
+  // ============================================================================
+  // AUTHENTICATION & USER MANAGEMENT ROUTES (100% Passwordless)
+  // ============================================================================
+  app.get('/api/auth/status', (_req, res) => {
+    const authStore = loadAuthStore();
+    const adminPresent = hasAnyAdmin(authStore);
+    const firebaseCfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    res.json({
+      hasAdmin: adminPresent,
+      passwordlessOnly: true,
+      firebaseConfigured: fs.existsSync(firebaseCfgPath),
+    });
+  });
+
+  app.post('/api/auth/firebase', authLimiter.middleware, async (req, res) => {
+    try {
+      const body = stripDangerousKeys(req.body || {}) as { idToken?: string };
+      const idToken = typeof body.idToken === 'string' ? body.idToken.trim() : '';
+      if (!idToken) {
+        res.status(400).json({ ok: false, error: 'Token Firebase ausente.' });
+        return;
+      }
+      const claims = await verifyFirebaseIdToken(idToken);
+      const authStore = loadAuthStore();
+      const idx = authStore.users.findIndex(
+        (u) => u.email.toLowerCase() === claims.email || (u.googleSub && u.googleSub === claims.uid)
+      );
+      const isDesignatedAdmin = isInitialAdminEmail(claims.email);
+      const now = new Date().toISOString();
+
+      let userRecord: ServerUserRecord;
+      if (idx >= 0) {
+        const existing = authStore.users[idx];
+        if (!existing.active) {
+          res.status(403).json({ ok: false, error: 'Conta desativada pelo administrador.' });
+          return;
+        }
+        userRecord = {
+          ...existing,
+          name: existing.name || claims.name,
+          googleSub: claims.uid,
+          role: isDesignatedAdmin || existing.role === 'admin' ? 'admin' : existing.role,
+          authProvider: 'google',
+          lastLoginAt: now,
+          updatedAt: now,
+        };
+        authStore.users[idx] = userRecord;
+      } else {
+        userRecord = {
+          id: `usr-${crypto.randomBytes(6).toString('hex')}`,
+          name: claims.name,
+          email: claims.email,
+          role: isDesignatedAdmin ? 'admin' : 'user',
+          active: true,
+          authProvider: 'google',
+          googleSub: claims.uid,
+          allowedAppIds: [],
+          createdAt: now,
+          updatedAt: now,
+          lastLoginAt: now,
+        };
+        authStore.users.unshift(userRecord);
+      }
+      saveAuthStore(authStore);
+      const token = signSessionToken(userRecord);
+      setSessionCookie(req, res, token);
+      res.json({ ok: true, user: sanitizeUserForClient(userRecord), token });
+    } catch (err) {
+      res.status(401).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Falha na validação Google/Firebase.',
+      });
+    }
+  });
+
+  app.get('/api/auth/session', (req, res) => {
+    const user = resolveRequestUser(req);
+    res.setHeader('Cache-Control', 'no-store');
+    if (!user) {
+      res.json({ ok: true, authenticated: false, user: null });
+      return;
+    }
+    res.json({ ok: true, authenticated: true, user: sanitizeUserForClient(user) });
+  });
+
+  app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json({ ok: true, user: sanitizeUserForClient(req.authUser!) });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
+  });
+
+  // Admin-only User & Permissions Management
+  app.get('/api/users', requireAdminOnly, (_req, res) => {
+    const authStore = loadAuthStore();
+    res.json({ users: authStore.users.map(sanitizeUserForClient) });
+  });
+
+  app.post('/api/users', requireAdminOnly, (req, res) => {
+    try {
+      const body = stripDangerousKeys(req.body || {}) as {
+        name?: string;
+        email?: string;
+        username?: string;
+        role?: string;
+        instructorPermissions?: unknown;
+        allowedAppIds?: unknown;
+      };
+      const name = typeof body.name === 'string' ? body.name.trim().slice(0, 80) : '';
+      const email = typeof body.email === 'string' ? body.email.trim().toLowerCase().slice(0, 140) : '';
+      const role: CanonicalRole = normalizeCanonicalRole(body.role);
+      if (!name || !email || !email.includes('@')) {
+        res.status(400).json({ error: 'Informe nome e e-mail válido.' });
+        return;
+      }
+
+      const authStore = loadAuthStore();
+      if (authStore.users.some((u) => u.email.toLowerCase() === email)) {
+        res.status(409).json({ error: 'Já existe usuário cadastrado com este e-mail.' });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const created: ServerUserRecord = {
+        id: `usr-${crypto.randomBytes(6).toString('hex')}`,
+        name,
+        email,
+        username: typeof body.username === 'string' ? body.username.trim().toLowerCase().slice(0, 60) : undefined,
+        role,
+        active: true,
+        authProvider: 'google',
+        instructorPermissions:
+          role === 'instructor' ? sanitizeInstructorPermissions(body.instructorPermissions) : undefined,
+        allowedAppIds: Array.isArray(body.allowedAppIds)
+          ? body.allowedAppIds.filter((id): id is string => typeof id === 'string').slice(0, 100)
+          : [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      authStore.users.push(created);
+      saveAuthStore(authStore);
+      res.status(201).json({ ok: true, user: sanitizeUserForClient(created) });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Erro ao criar usuário.' });
+    }
+  });
+
+  app.put('/api/users/:id', requireAdminOnly, (req, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const authStore = loadAuthStore();
+      const idx = authStore.users.findIndex((u) => u.id === id);
+      if (idx < 0) {
+        res.status(404).json({ error: 'Usuário não encontrado.' });
+        return;
+      }
+      const existing = authStore.users[idx];
+      const body = stripDangerousKeys(req.body || {}) as Record<string, unknown>;
+      const nextRole: CanonicalRole =
+        typeof body.role === 'string' ? normalizeCanonicalRole(body.role) : existing.role;
+      const nextActive = typeof body.active === 'boolean' ? body.active : existing.active;
+
+      if (existing.role === 'admin' && (nextRole !== 'admin' || !nextActive)) {
+        const otherActiveAdmins = authStore.users.filter(
+          (u) => u.id !== existing.id && u.role === 'admin' && u.active
+        );
+        if (otherActiveAdmins.length === 0) {
+          res.status(400).json({ error: 'Não é permitido remover ou desativar o último administrador ativo.' });
+          return;
+        }
+      }
+
+      const updated: ServerUserRecord = {
+        ...existing,
+        name: typeof body.name === 'string' && body.name.trim() ? body.name.trim().slice(0, 80) : existing.name,
+        role: nextRole,
+        active: nextActive,
+        authProvider: 'google',
+        instructorPermissions:
+          nextRole === 'instructor'
+            ? body.instructorPermissions !== undefined
+              ? sanitizeInstructorPermissions(body.instructorPermissions)
+              : existing.instructorPermissions || defaultInstructorPermissions()
+            : undefined,
+        allowedAppIds: Array.isArray(body.allowedAppIds)
+          ? body.allowedAppIds.filter((x): x is string => typeof x === 'string').slice(0, 100)
+          : existing.allowedAppIds,
+        updatedAt: new Date().toISOString(),
+      };
+      authStore.users[idx] = updated;
+      saveAuthStore(authStore);
+      res.json({ ok: true, user: sanitizeUserForClient(updated) });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Erro ao atualizar usuário.' });
+    }
+  });
+
+  app.delete('/api/users/:id', requireAdminOnly, (req: AuthenticatedRequest, res) => {
+    const id = String(req.params.id || '').trim();
+    const authStore = loadAuthStore();
+    const target = authStore.users.find((u) => u.id === id);
+    if (!target) {
+      res.status(404).json({ error: 'Usuário não encontrado.' });
+      return;
+    }
+    if (req.authUser?.id === id) {
+      res.status(400).json({ error: 'Você não pode excluir sua própria conta ativa.' });
+      return;
+    }
+    if (target.role === 'admin') {
+      const otherAdmins = authStore.users.filter((u) => u.id !== id && u.role === 'admin' && u.active);
+      if (otherAdmins.length === 0) {
+        res.status(400).json({ error: 'Não é permitido excluir o último administrador ativo.' });
+        return;
+      }
+    }
+    authStore.users = authStore.users.filter((u) => u.id !== id);
+    saveAuthStore(authStore);
+    res.json({ ok: true, deletedId: id });
+  });
+
   app.get('/api/ai/status', (_req, res) => {
     res.json({
       configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
@@ -545,6 +1170,7 @@ async function startServer() {
 
   app.post(
     '/api/assets3d/upload',
+    requireCentralAccess,
     uploadLimiter.middleware,
     express.raw({ type: '*/*', limit: '26mb' }),
     (req, res) => {
@@ -576,12 +1202,13 @@ async function startServer() {
           return;
         }
 
-        if (!fs.existsSync(ASSETS_3D_DIR)) {
-          fs.mkdirSync(ASSETS_3D_DIR, { recursive: true });
+        const assetsDir = getAssets3DDir();
+        if (!fs.existsSync(assetsDir)) {
+          fs.mkdirSync(assetsDir, { recursive: true });
         }
         const storedName = `${rawAssetId}_${safeBase}`;
-        const resolved = path.resolve(ASSETS_3D_DIR, storedName);
-        if (!resolved.startsWith(ASSETS_3D_DIR + path.sep)) {
+        const resolved = path.resolve(assetsDir, storedName);
+        if (!resolved.startsWith(assetsDir + path.sep)) {
           res.status(403).json({ error: 'Acesso negado ao caminho de destino.' });
           return;
         }
@@ -601,14 +1228,59 @@ async function startServer() {
     }
   );
 
+  // Strictly gated 3D/PDF asset access: requires either Central admin/instructor session OR valid non-revoked App Scope Token
   app.get('/api/assets3d/:filename', (req, res) => {
     try {
+      const assetsDir = getAssets3DDir();
       const safeName = sanitizeAssetFilename(String(req.params.filename || ''));
-      const resolved = path.resolve(ASSETS_3D_DIR, safeName);
-      if (!resolved.startsWith(ASSETS_3D_DIR + path.sep)) {
+      const resolved = path.resolve(assetsDir, safeName);
+      if (!resolved.startsWith(assetsDir + path.sep)) {
         res.status(403).json({ error: 'Caminho inválido.' });
         return;
       }
+
+      const store = ensureStore();
+      const appTokenRaw =
+        (typeof req.query.appToken === 'string' ? req.query.appToken.trim() : '') ||
+        String(req.header('x-app-scope-token') || '').trim();
+
+      let authorized = false;
+
+      if (appTokenRaw) {
+        const scopePayload = verifyAppScopeToken(appTokenRaw);
+        if (!scopePayload) {
+          res.status(403).json({ error: 'Token de aplicativo inválido ou expirado.' });
+          return;
+        }
+        const appRec = store.apps.find((a) => String(a.id || '') === scopePayload.appId);
+        if (!appRec || appRec.published !== true || isAppExpired(appRec)) {
+          res.status(403).json({ error: 'Acesso revogado: aplicativo despublicado ou expirado.' });
+          return;
+        }
+        if (!scopePayload.allowedFiles.includes(safeName)) {
+          res.status(403).json({ error: 'Arquivo não autorizado para este aplicativo individual.' });
+          return;
+        }
+        authorized = true;
+      } else {
+        const user = resolveRequestUser(req);
+        if (!user) {
+          res.status(401).json({ error: 'Autenticação necessária para acessar arquivos 3D e documentos.' });
+          return;
+        }
+        if (user.role === 'admin') {
+          authorized = true;
+        } else {
+          res.status(403).json({ error: 'Acesso direto negado: utilize o link exclusivo do aplicativo autorizado.' });
+          return;
+        }
+      }
+
+      if (!authorized) {
+        res.status(403).json({ error: 'Acesso negado ao arquivo.' });
+        return;
+      }
+
       if (!fs.existsSync(resolved)) {
         res.status(404).json({ error: 'Arquivo 3D não encontrado no servidor.' });
         return;
@@ -627,7 +1299,7 @@ async function startServer() {
       };
       res.setHeader('Content-Type', mimeMap[ext] || 'application/octet-stream');
       res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.setHeader('Cache-Control', 'private, no-store');
       res.sendFile(resolved);
     } catch {
       res.status(500).json({ error: 'Erro ao servir arquivo 3D.' });
@@ -635,8 +1307,63 @@ async function startServer() {
   });
 
   app.get('/api/pwa-manifest', (req, res) => {
-    const scopeType = req.query.scopeType === 'category' ? 'category' : req.query.scopeType === 'equipment' ? 'equipment' : 'global';
-    const targetId = typeof req.query.targetId === 'string' ? req.query.targetId.slice(0, 120) : '';
+    const rawSlug =
+      typeof req.query.slug === 'string'
+        ? req.query.slug
+            .trim()
+            .toLowerCase()
+            .replace(/[^a-z0-9-]+/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .slice(0, 48)
+        : '';
+
+    if (rawSlug) {
+      const store = ensureStore();
+      const matched = store.apps.find((a) => String(a.slug || '').toLowerCase() === rawSlug);
+      if (matched && (matched.published !== true || isAppExpired(matched))) {
+        res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+        res.json({
+          id: `/apps/${encodeURIComponent(rawSlug)}`,
+          name: 'Aplicativo Indisponível',
+          short_name: 'Revogado',
+          description: 'Acesso revogado ou expirado.',
+          theme_color: '#101B2D',
+          background_color: '#101B2D',
+          display: 'standalone',
+          start_url: `/apps/${encodeURIComponent(rawSlug)}`,
+          scope: '/',
+          icons: [
+            { src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+            { src: '/pwa-512x512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+          ],
+        });
+        return;
+      }
+      if (matched) {
+        const startUrl = `/apps/${encodeURIComponent(rawSlug)}`;
+        res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+        res.json({
+          id: startUrl,
+          name: String(matched.appName || 'Lion App'),
+          short_name: String(matched.shortName || 'Lion App'),
+          description: String(matched.description || 'Aplicativo técnico dedicado.'),
+          theme_color: /^#[0-9a-fA-F]{6}$/.test(String(matched.themeColor || ''))
+            ? String(matched.themeColor)
+            : '#101B2D',
+          background_color: '#101B2D',
+          display: 'standalone',
+          start_url: startUrl,
+          scope: '/',
+          icons: [
+            { src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+            { src: '/pwa-512x512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+            { src: '/pwa-maskable-512x512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
+          ],
+        });
+        return;
+      }
+    }
+
     const appName =
       typeof req.query.name === 'string' && req.query.name.trim()
         ? req.query.name.trim().slice(0, 80)
@@ -648,56 +1375,12 @@ async function startServer() {
     const description =
       typeof req.query.description === 'string' && req.query.description.trim()
         ? req.query.description.trim().slice(0, 220)
-        : 'Aplicativo técnico dedicado online e offline para equipamentos de mineração.';
+        : 'Plataforma privada de treinamento técnico para equipamentos de mineração.';
     const themeColor =
       typeof req.query.themeColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(req.query.themeColor)
         ? req.query.themeColor
         : '#101B2D';
-
-    const contentIds =
-      typeof req.query.contentIds === 'string'
-        ? req.query.contentIds.replace(/[^a-zA-Z0-9_,-]/g, '').slice(0, 1200)
-        : '';
-    const eqData =
-      typeof req.query.eqData === 'string'
-        ? req.query.eqData.replace(/[^a-zA-Z0-9_,:;-]/g, '').slice(0, 600)
-        : '';
-
-    const rawSlug =
-      typeof req.query.slug === 'string'
-        ? req.query.slug
-            .trim()
-            .toLowerCase()
-            .replace(/[^a-z0-9-]+/g, '-')
-            .replace(/^-+|-+$/g, '')
-            .slice(0, 48)
-        : '';
-
-    const startParams = new URLSearchParams();
-    if (!rawSlug) {
-      if (scopeType === 'equipment' && targetId) {
-        startParams.set('appScope', 'equipment');
-        startParams.set('equipmentId', targetId);
-      } else if (scopeType === 'category' && targetId) {
-        startParams.set('appScope', 'category');
-        startParams.set('categoryId', targetId);
-      }
-      if (scopeType !== 'global' && targetId) {
-        startParams.set('appName', appName);
-        startParams.set('shortName', shortName);
-        if (contentIds) {
-          startParams.set('contentIds', contentIds);
-        }
-        if (scopeType === 'equipment' && eqData) {
-          startParams.set('eqData', eqData);
-        }
-      }
-    }
-    const startUrl = rawSlug
-      ? `/apps/${encodeURIComponent(rawSlug)}`
-      : startParams.toString()
-      ? `/?${startParams.toString()}`
-      : '/';
+    const startUrl = rawSlug ? `/apps/${encodeURIComponent(rawSlug)}` : '/';
 
     res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
     res.json({
@@ -711,69 +1394,619 @@ async function startServer() {
       start_url: startUrl,
       scope: '/',
       icons: [
-        {
-          src: '/pwa-192x192.png',
-          sizes: '192x192',
-          type: 'image/png',
-          purpose: 'any',
-        },
-        {
-          src: '/pwa-512x512.png',
-          sizes: '512x512',
-          type: 'image/png',
-          purpose: 'any',
-        },
-        {
-          src: '/pwa-maskable-512x512.png',
-          sizes: '512x512',
-          type: 'image/png',
-          purpose: 'maskable',
-        },
+        { src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+        { src: '/pwa-512x512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+        { src: '/pwa-maskable-512x512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
       ],
     });
   });
 
-  app.get('/api/library', async (_req, res) => {
-    let store = ensureStore();
-    if (isStoreEffectivelyEmpty(store) && githubStorageService.isConfigured()) {
-      try {
-        const remote = await githubStorageService.pullStore();
-        if (remote) {
-          const deletedEntries = mergeDeletedEntries(remote.deletedEntries, remote.deletedIds);
-          store = {
-            ...store,
-            contents: remote.contents,
-            equipment: remote.equipment,
-            categories: remote.categories,
-            apps: remote.apps,
-            appAccessLogs: remote.appAccessLogs,
-            appCustomization: remote.appCustomization || store.appCustomization,
-            deletedEntries,
-            deletedIds: deletedEntries.map((d) => d.id),
-            lastSyncedAt: remote.lastSyncedAt || new Date().toISOString(),
-          };
-          writeStore(store);
+  // ============================================================================
+  // VISITOR CATALOG: Published Admin-Created Apps ONLY (Zero Central Data)
+  // ============================================================================
+  app.get('/api/public/apps', async (req, res) => {
+    try {
+      let store = ensureStore();
+      if (store.apps.length === 0 && githubStorageService.isConfigured()) {
+        try {
+          const remote = await githubStorageService.pullStore();
+          if (remote) {
+            const deletedEntries = mergeDeletedEntries(remote.deletedEntries, remote.deletedIds);
+            store = {
+              ...store,
+              contents: remote.contents,
+              equipment: remote.equipment,
+              categories: remote.categories,
+              apps: remote.apps,
+              appAccessLogs: remote.appAccessLogs,
+              appCustomization: remote.appCustomization || store.appCustomization,
+              deletedEntries,
+              deletedIds: deletedEntries.map((d) => d.id),
+              lastSyncedAt: remote.lastSyncedAt || new Date().toISOString(),
+            };
+            writeStore(store);
+          }
+        } catch {
+          // Keep local store cleanly if GitHub is unreachable
         }
-      } catch {
-        // Keep local cache available cleanly if GitHub pull temporarily fails
+      }
+      const authStore = loadAuthStore();
+      const requestUser = resolveRequestUser(req);
+
+      const visibleApps = store.apps
+        .filter((appRec) => {
+          if (appRec.published !== true || isAppExpired(appRec)) return false;
+          if (!isAppCreatedByAdmin(appRec, authStore)) return false;
+
+          const mode = String(appRec.accessMode || 'public');
+          if (!requestUser) {
+            // Anonymous visitors can browse published non-private Admin apps
+            return mode !== 'private';
+          }
+
+          if (requestUser.role === 'admin') return true;
+
+          if (
+            requestUser.role === 'user' &&
+            Array.isArray(requestUser.allowedAppIds) &&
+            requestUser.allowedAppIds.length > 0 &&
+            !requestUser.allowedAppIds.includes(String(appRec.id)) &&
+            !requestUser.allowedAppIds.includes(String(appRec.slug))
+          ) {
+            return false;
+          }
+
+          if (mode === 'private' || mode === 'authenticated') {
+            const allowedUserIds = Array.isArray(appRec.allowedUserIds)
+              ? (appRec.allowedUserIds as unknown[]).map(String)
+              : [];
+            if (allowedUserIds.length > 0 && !allowedUserIds.includes(requestUser.id)) {
+              return false;
+            }
+            const allowedRoles = Array.isArray(appRec.allowedRoles)
+              ? (appRec.allowedRoles as unknown[]).map(String)
+              : ['admin', 'instructor', 'user', 'student'];
+            const roleOk =
+              allowedRoles.includes(requestUser.role) ||
+              (requestUser.role === 'user' && allowedRoles.includes('student'));
+            if (!roleOk) return false;
+          }
+
+          return true;
+        })
+        .map(sanitizePublicAppSummary);
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, apps: visibleApps });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Erro ao listar aplicativos publicados.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // ISOLATED INDIVIDUAL APP BUNDLE (Public / QR / Authenticated Per App)
+  // ============================================================================
+  app.get('/api/public/apps/:slugOrId/bundle', (req, res) => {
+    try {
+      const key = String(req.params.slugOrId || '').trim().toLowerCase();
+      const store = ensureStore();
+      const authStore = loadAuthStore();
+      const appRec = store.apps.find(
+        (a) =>
+          String(a.id || '').toLowerCase() === key ||
+          String(a.slug || '').toLowerCase() === key
+      );
+
+      if (!appRec) {
+        res.status(404).json({ ok: false, code: 'APP_NOT_FOUND', error: 'Aplicativo individual não encontrado.' });
+        return;
+      }
+
+      const requestUser = resolveRequestUser(req);
+      const isCentralPreview =
+        req.query.preview === '1' && Boolean(requestUser && requestUser.role === 'admin');
+
+      if (appRec.published !== true && !isCentralPreview) {
+        res.status(403).json({
+          ok: false,
+          code: 'APP_REVOKED',
+          error: 'Acesso revogado: este aplicativo foi despublicado pelo administrador.',
+        });
+        return;
+      }
+
+      if (isAppExpired(appRec) && !isCentralPreview) {
+        res.status(403).json({
+          ok: false,
+          code: 'APP_EXPIRED',
+          error: 'O link/QR Code de acesso deste aplicativo expirou.',
+        });
+        return;
+      }
+
+      // Anonymous visitors may ONLY access published Admin-created Apps
+      if (!isCentralPreview && !requestUser && !isAppCreatedByAdmin(appRec, authStore)) {
+        res.status(401).json({
+          ok: false,
+          code: 'AUTH_REQUIRED',
+          appName: appRec.appName,
+          publicationCode: String(appRec.publicationCode || ''),
+          error: 'Acesso visitante permitido apenas para aplicativos publicados pelo Administrador. Faça login autorizado para continuar.',
+        });
+        return;
+      }
+
+      // Reject manual URL parameter tampering attempting to load another equipment/target/category
+      const appTargetId = String(appRec.targetId || '');
+      const tamperEq =
+        (typeof req.query.equipmentId === 'string' && req.query.equipmentId.trim()) ||
+        (typeof req.query.equipment === 'string' && req.query.equipment.trim()) ||
+        (typeof req.query.targetId === 'string' && req.query.targetId.trim()) ||
+        '';
+      if (tamperEq && tamperEq !== appTargetId) {
+        res.status(403).json({
+          ok: false,
+          code: 'SCOPE_VIOLATION',
+          error: 'Violação de isolamento: este aplicativo não autoriza o acesso a outros equipamentos.',
+        });
+        return;
+      }
+      const tamperCategory = typeof req.query.categoryId === 'string' ? req.query.categoryId.trim() : '';
+      if (tamperCategory && (appRec.scopeType !== 'category' || tamperCategory !== appTargetId)) {
+        res.status(403).json({
+          ok: false,
+          code: 'SCOPE_VIOLATION',
+          error: 'Violação de isolamento: categoria fora do escopo autorizado.',
+        });
+        return;
+      }
+
+      const accessMode = String(appRec.accessMode || 'public');
+      if (!isCentralPreview && (accessMode === 'authenticated' || accessMode === 'private')) {
+        if (!requestUser) {
+          res.status(401).json({
+            ok: false,
+            code: 'AUTH_REQUIRED',
+            appName: appRec.appName,
+            publicationCode: appRec.publicationCode || buildPublicationCode(String(appRec.targetLabel || ''), appTargetId, store.apps),
+            error: 'Autenticação obrigatória para acessar este aplicativo.',
+          });
+          return;
+        }
+        if (requestUser.role !== 'admin') {
+          const allowedUserIds = Array.isArray(appRec.allowedUserIds)
+            ? (appRec.allowedUserIds as unknown[]).map(String)
+            : [];
+          if (allowedUserIds.length > 0 && !allowedUserIds.includes(requestUser.id)) {
+            res.status(403).json({
+              ok: false,
+              code: 'ACCESS_DENIED',
+              error: 'Seu usuário não está autorizado para acessar este aplicativo específico.',
+            });
+            return;
+          }
+          if (
+            requestUser.role === 'user' &&
+            Array.isArray(requestUser.allowedAppIds) &&
+            requestUser.allowedAppIds.length > 0 &&
+            !requestUser.allowedAppIds.includes(String(appRec.id)) &&
+            !requestUser.allowedAppIds.includes(String(appRec.slug))
+          ) {
+            res.status(403).json({
+              ok: false,
+              code: 'ACCESS_DENIED',
+              error: 'Este aplicativo não está liberado na lista de acessos do seu usuário.',
+            });
+            return;
+          }
+          const allowedRoles = Array.isArray(appRec.allowedRoles)
+            ? (appRec.allowedRoles as unknown[]).map(String)
+            : ['admin', 'instructor', 'user', 'student'];
+          const userRoleAccepted =
+            allowedRoles.includes(requestUser.role) ||
+            (requestUser.role === 'user' && allowedRoles.includes('student'));
+          if (!userRoleAccepted) {
+            res.status(403).json({
+              ok: false,
+              code: 'ROLE_DENIED',
+              error: 'Seu perfil não tem permissão para abrir este aplicativo.',
+            });
+            return;
+          }
+        }
+      }
+
+      if (!isCentralPreview && requestUser && requestUser.role !== 'admin') {
+        if (
+          requestUser.role === 'user' &&
+          Array.isArray(requestUser.allowedAppIds) &&
+          requestUser.allowedAppIds.length > 0 &&
+          !requestUser.allowedAppIds.includes(String(appRec.id)) &&
+          !requestUser.allowedAppIds.includes(String(appRec.slug))
+        ) {
+          res.status(403).json({
+            ok: false,
+            code: 'ACCESS_DENIED',
+            error: 'Este aplicativo não está liberado para sua conta.',
+          });
+          return;
+        }
+      }
+
+      let scopedEquipment: Record<string, unknown> | null = null;
+      if (appRec.scopeType === 'equipment') {
+        const targetLabelNorm = String(appRec.targetLabel || '').trim().toLowerCase();
+        const rawEq =
+          store.equipment.find((e) => String(e.id || '') === appTargetId) ||
+          store.equipment.find(
+            (e) =>
+              `${String(e.manufacturer || '').trim()} ${String(e.model || '').trim()}`.toLowerCase() ===
+              targetLabelNorm
+          );
+        if (!rawEq || rawEq.hidden === true) {
+          res.status(404).json({ ok: false, code: 'TARGET_NOT_FOUND', error: 'Equipamento vinculado não está mais disponível.' });
+          return;
+        }
+        scopedEquipment = filterIsolatedEquipment(rawEq, appRec);
+      }
+
+      const selectedContentIds = Array.isArray(appRec.selectedContentIds)
+        ? new Set((appRec.selectedContentIds as unknown[]).map(String))
+        : null;
+      const allowedAttachmentIds = Array.isArray(appRec.allowedAttachmentIds)
+        ? new Set((appRec.allowedAttachmentIds as unknown[]).map(String))
+        : null;
+
+      let filteredContents = store.contents
+        .filter((c) => c.hidden !== true)
+        .filter((c) => {
+          if (selectedContentIds !== null) {
+            return selectedContentIds.has(String(c.id || ''));
+          }
+          if (appRec.scopeType === 'equipment' && scopedEquipment) {
+            const eqModel = String(scopedEquipment.model || '').trim().toLowerCase();
+            return (
+              String(c.equipmentModel || '').trim().toLowerCase() === eqModel ||
+              String(c.categoryName || '').trim().toLowerCase() === String(scopedEquipment.category || '').trim().toLowerCase()
+            );
+          }
+          if (appRec.scopeType === 'category') {
+            return String(c.categoryId || '') === appTargetId;
+          }
+          if (appRec.scopeType === 'content') {
+            return String(c.id || '') === appTargetId;
+          }
+          return false;
+        })
+        .map((c) => {
+          if (!allowedAttachmentIds || allowedAttachmentIds.size === 0 || !Array.isArray(c.attachments)) {
+            return c;
+          }
+          return {
+            ...c,
+            attachments: (c.attachments as Record<string, unknown>[]).filter((att) =>
+              allowedAttachmentIds.has(String(att.id || ''))
+            ),
+          };
+        });
+
+      const tamperContentId = typeof req.query.contentId === 'string' ? req.query.contentId.trim() : '';
+      if (tamperContentId && !filteredContents.some((c) => String(c.id || '') === tamperContentId)) {
+        res.status(403).json({
+          ok: false,
+          code: 'SCOPE_VIOLATION',
+          error: 'Violação de isolamento: conteúdo solicitado não pertence a este aplicativo.',
+        });
+        return;
+      }
+
+      const filteredCategories = store.categories.filter((cat) => {
+        if (cat.hidden === true) return false;
+        if (appRec.scopeType === 'category') return String(cat.id || '') === appTargetId;
+        if (scopedEquipment) {
+          return String(cat.name || '').trim().toLowerCase() === String(scopedEquipment.category || '').trim().toLowerCase();
+        }
+        return filteredContents.some((c) => String(c.categoryId || '') === String(cat.id || ''));
+      });
+
+      const sanitizedApp = sanitizeAppForClient({
+        ...appRec,
+        publicationCode:
+          appRec.publicationCode ||
+          buildPublicationCode(String(appRec.targetLabel || ''), appTargetId, store.apps),
+      });
+
+      const allowedFiles = new Set<string>();
+      collectAssetFilesFromValue(scopedEquipment, allowedFiles);
+      collectAssetFilesFromValue(filteredContents, allowedFiles);
+      collectAssetFilesFromValue(sanitizedApp, allowedFiles);
+
+      const appScopeToken = signAppScopeToken({
+        appId: String(appRec.id),
+        publicationCode: String(sanitizedApp.publicationCode || ''),
+        scopeType: String(appRec.scopeType || 'equipment'),
+        targetId: appTargetId,
+        allowedFiles: Array.from(allowedFiles),
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        app: sanitizedApp,
+        equipment: scopedEquipment,
+        categories: filteredCategories,
+        contents: filteredContents,
+        appScopeToken,
+        serverTime: new Date().toISOString(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Erro ao montar pacote isolado do aplicativo.',
+      });
+    }
+  });
+
+  type GitHubLibraryStatusCode =
+    | 'connected'
+    | 'not_configured'
+    | 'auth_error'
+    | 'read_error'
+    | 'connection_error';
+
+  const classifyGitHubLibraryError = (err: unknown): {
+    status: GitHubLibraryStatusCode;
+    code: string;
+    message: string;
+  } => {
+    const ghErr = err instanceof GitHubStorageError ? err : null;
+    const msg = err instanceof Error ? err.message : String(err || 'Erro ao consultar GitHub.');
+    if (
+      ghErr?.code === 'GITHUB_UNAUTHORIZED' ||
+      ghErr?.code === 'GITHUB_FORBIDDEN' ||
+      ghErr?.code === 'MISSING_GITHUB_TOKEN' ||
+      ghErr?.status === 401 ||
+      ghErr?.status === 403
+    ) {
+      return { status: 'auth_error', code: ghErr?.code || 'GITHUB_AUTH_ERROR', message: msg };
+    }
+    if (
+      ghErr?.code === 'INVALID_REMOTE_JSON' ||
+      ghErr?.code === 'GITHUB_NOT_A_FILE' ||
+      ghErr?.code === 'GITHUB_NOT_FOUND' ||
+      ghErr?.code === 'GITHUB_UNPROCESSABLE'
+    ) {
+      return { status: 'read_error', code: ghErr?.code || 'GITHUB_READ_ERROR', message: msg };
+    }
+    return {
+      status: 'connection_error',
+      code: ghErr?.code || 'GITHUB_CONNECTION_ERROR',
+      message: msg,
+    };
+  };
+
+  const mergeRemoteStoreIntoLocal = (
+    local: StoreData,
+    remote: StoreSnapshotPayload
+  ): StoreData => {
+    const deletedEntries = mergeDeletedEntries(
+      local.deletedEntries,
+      remote.deletedIds || [],
+      remote.deletedEntries || []
+    );
+    const delMap = new Map<string, number>();
+    for (const d of deletedEntries) {
+      delMap.set(d.id, Date.parse(d.deletedAt || '') || Date.now());
+    }
+    const mergeByTimestamp = (
+      localArr: Record<string, unknown>[],
+      remoteArr: Record<string, unknown>[]
+    ): Record<string, unknown>[] => {
+      const byId = new Map<string, Record<string, unknown>>();
+      for (const item of [...localArr, ...remoteArr]) {
+        if (!item || typeof item !== 'object') continue;
+        const id = String(item.id || '').trim();
+        if (!id) continue;
+        const itemTs = Date.parse(String(item.updatedAt || item.createdAt || '')) || 0;
+        const delTs = delMap.get(id);
+        if (delTs !== undefined && (itemTs === 0 || delTs >= itemTs)) continue;
+        const prev = byId.get(id);
+        if (!prev) {
+          byId.set(id, item);
+        } else {
+          const prevTs = Date.parse(String(prev.updatedAt || prev.createdAt || '')) || 0;
+          if (itemTs >= prevTs) {
+            byId.set(id, item);
+          }
+        }
+      }
+      return Array.from(byId.values());
+    };
+
+    const localCustomTs = Date.parse(String(local.appCustomization?.updatedAt || '')) || 0;
+    const remoteCustomTs = Date.parse(String(remote.appCustomization?.updatedAt || '')) || 0;
+
+    return {
+      contents: mergeByTimestamp(local.contents, remote.contents || []),
+      equipment: mergeByTimestamp(local.equipment, remote.equipment || []),
+      categories: mergeByTimestamp(local.categories, remote.categories || []),
+      apps: mergeByTimestamp(local.apps, remote.apps || []).map(sanitizeAppForClient),
+      appAccessLogs:
+        (remote.appAccessLogs || []).length > local.appAccessLogs.length
+          ? remote.appAccessLogs
+          : local.appAccessLogs,
+      auditLogs: local.auditLogs,
+      appCustomization:
+        remoteCustomTs >= localCustomTs
+          ? remote.appCustomization || local.appCustomization
+          : local.appCustomization || remote.appCustomization,
+      deletedEntries,
+      deletedIds: deletedEntries.map((d) => d.id),
+      lastSyncedAt: remote.lastSyncedAt || new Date().toISOString(),
+    };
+  };
+
+  const loadCentralLibrary = async (options: { pullFromGitHub?: boolean } = {}) => {
+    let store = ensureStore();
+    const ghStatusInfo = githubStorageService.getStatus();
+    const configured = ghStatusInfo.configured;
+    let source: 'GitHub' | 'Cache Local' = 'Cache Local';
+    let githubStatus: GitHubLibraryStatusCode = configured ? 'connected' : 'not_configured';
+    let githubError: string | undefined;
+    let githubErrorCode: string | undefined;
+
+    if (configured && options.pullFromGitHub !== false) {
+      try {
+        const timeoutMs = 4500;
+        const remote = await Promise.race<StoreSnapshotPayload | null>([
+          githubStorageService.pullStore(),
+          new Promise<never>((_resolve, reject) =>
+            setTimeout(
+              () =>
+                reject(
+                  new GitHubStorageError(
+                    'Tempo limite ao consultar repositório central GitHub.',
+                    { status: 504, code: 'GITHUB_TIMEOUT', retryable: true }
+                  )
+                ),
+              timeoutMs
+            )
+          ),
+        ]);
+
+        if (remote) {
+          store = mergeRemoteStoreIntoLocal(store, remote);
+          writeStore(store);
+          source = 'GitHub';
+          githubStatus = 'connected';
+        } else {
+          githubStatus = 'connected';
+        }
+      } catch (err) {
+        const classified = classifyGitHubLibraryError(err);
+        githubStatus = classified.status;
+        githubErrorCode = classified.code;
+        githubError = classified.message;
       }
     }
-    res.json({
+
+    const latestStatus = githubStorageService.getStatus();
+    return {
+      store,
+      source,
+      github: {
+        configured,
+        status: githubStatus,
+        owner: latestStatus.owner,
+        repo: latestStatus.repo,
+        branch: latestStatus.branch,
+        commitSha: latestStatus.lastCommitSha,
+        error: githubError,
+        code: githubErrorCode,
+      },
+    };
+  };
+
+  const buildScopedLibraryResponse = (
+    user: NonNullable<AuthenticatedRequest['authUser']>,
+    loaded: Awaited<ReturnType<typeof loadCentralLibrary>>
+  ) => {
+    const { store, source, github } = loaded;
+    if (user.role === 'instructor') {
+      const perms = getInstructorScope(user);
+      if (!perms.allEquipmentAccess) {
+        const allowedEqSet = new Set(perms.allowedEquipmentIds);
+        const scopedEq = store.equipment.filter((e) => allowedEqSet.has(String(e.id || '')));
+        const scopedModels = new Set(scopedEq.map((e) => String(e.model || '').trim().toLowerCase()));
+        const scopedCats = new Set(scopedEq.map((e) => String(e.category || '').trim().toLowerCase()));
+        const scopedContents = store.contents.filter((c) => {
+          const modelMatch = scopedModels.has(String(c.equipmentModel || '').trim().toLowerCase());
+          const catMatch = scopedCats.has(String(c.categoryName || '').trim().toLowerCase());
+          return modelMatch || catMatch;
+        });
+        const scopedApps = store.apps.filter(
+          (a) =>
+            String(a.ownerId || '') === user.id ||
+            (a.scopeType === 'equipment' && allowedEqSet.has(String(a.targetId || '')))
+        );
+        return {
+          ...store,
+          equipment: scopedEq,
+          contents: scopedContents,
+          apps: scopedApps.map(sanitizeAppForClient),
+          auditLogs: [],
+          appAccessLogs: [],
+          source,
+          github: {
+            configured: github.configured,
+            status: github.status,
+            commitSha: github.commitSha,
+            error: github.error,
+            code: github.code,
+          },
+          counts: computeLibraryCounts({
+            equipment: scopedEq,
+            contents: scopedContents,
+            categories: store.categories,
+          }),
+        };
+      }
+    }
+
+    return {
       ...store,
       apps: store.apps.map(sanitizeAppForClient),
+      source,
+      github,
+      counts: computeLibraryCounts(store),
+    };
+  };
+
+  // ============================================================================
+  // CENTRAL PLATFORM DATA ROUTES (Admin & Authorized Instructors ONLY)
+  // ============================================================================
+  app.get('/api/library', requireCentralAccess, async (req: AuthenticatedRequest, res) => {
+    const localOnly = req.query.localOnly === '1';
+    const loaded = await loadCentralLibrary({ pullFromGitHub: !localOnly });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(buildScopedLibraryResponse(req.authUser!, loaded));
+  });
+
+  app.post('/api/library/refresh', requireCentralAccess, async (req: AuthenticatedRequest, res) => {
+    const loaded = await loadCentralLibrary({ pullFromGitHub: true });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      refreshedAt: new Date().toISOString(),
+      ...buildScopedLibraryResponse(req.authUser!, loaded),
     });
   });
 
-  app.get('/api/apps', (_req, res) => {
+  app.get('/api/apps', requireCentralAccess, (req: AuthenticatedRequest, res) => {
     const store = ensureStore();
+    const user = req.authUser!;
+    let visibleApps = store.apps;
+    if (user.role === 'instructor') {
+      const perms = getInstructorScope(user);
+      if (!perms.allEquipmentAccess) {
+        const allowedEqSet = new Set(perms.allowedEquipmentIds);
+        visibleApps = store.apps.filter(
+          (a) =>
+            String(a.ownerId || '') === user.id ||
+            (a.scopeType === 'equipment' && allowedEqSet.has(String(a.targetId || '')))
+        );
+      }
+    }
     res.json({
-      apps: store.apps.map(sanitizeAppForClient),
-      accessLogs: store.appAccessLogs,
+      apps: visibleApps.map(sanitizeAppForClient),
+      accessLogs: user.role === 'admin' ? store.appAccessLogs : [],
       deletedIds: store.deletedIds,
     });
   });
 
-  app.get('/api/apps/:slugOrId', (req, res) => {
+  app.get('/api/apps/:slugOrId', requireCentralAccess, (req: AuthenticatedRequest, res) => {
     const key = String(req.params.slugOrId || '').trim().toLowerCase();
     const store = ensureStore();
     const found = store.apps.find(
@@ -785,11 +2018,25 @@ async function startServer() {
       res.status(404).json({ error: 'Aplicativo não encontrado.' });
       return;
     }
+    const user = req.authUser!;
+    if (user.role === 'instructor' && found.scopeType === 'equipment' && !canUserAccessEquipment(user, String(found.targetId || ''))) {
+      res.status(403).json({ error: 'Instrutor sem permissão para acessar este aplicativo.' });
+      return;
+    }
     res.json({ app: sanitizeAppForClient(found) });
   });
 
-  app.post('/api/apps', (req, res) => {
+  app.post('/api/apps', requireCentralAccess, (req: AuthenticatedRequest, res) => {
     try {
+      const user = req.authUser!;
+      if (user.role === 'instructor') {
+        const perms = getInstructorScope(user);
+        if (!perms.canGenerateApps) {
+          res.status(403).json({ error: 'Instrutor não autorizado a gerar ou editar aplicativos individuais.' });
+          return;
+        }
+      }
+
       const rawBody = req.body;
       if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
         res.status(400).json({ error: 'Payload inválido para aplicativo.' });
@@ -804,12 +2051,25 @@ async function startServer() {
         return;
       }
 
-      const cleanSlug = rawSlug
+      const scopeType =
+        incoming.scopeType === 'equipment' || incoming.scopeType === 'category' || incoming.scopeType === 'content'
+          ? incoming.scopeType
+          : 'equipment';
+      const targetId = typeof incoming.targetId === 'string' ? incoming.targetId.slice(0, 120) : '';
+
+      if (user.role === 'instructor') {
+        if (scopeType === 'equipment' && targetId && !canUserAccessEquipment(user, targetId)) {
+          res.status(403).json({ error: 'Instrutor não autorizado a publicar aplicativo para este equipamento.' });
+          return;
+        }
+      }
+
+      const baseSlug = rawSlug
         .toLowerCase()
         .replace(/[^a-z0-9-]+/g, '-')
         .replace(/^-+|-+$/g, '')
         .slice(0, 48);
-      if (!cleanSlug) {
+      if (!baseSlug) {
         res.status(400).json({ error: 'Slug inválido para o aplicativo.' });
         return;
       }
@@ -817,24 +2077,7 @@ async function startServer() {
       const store = ensureStore();
       const existingIdx = store.apps.findIndex((a) => String(a.id) === id);
       const existing = existingIdx >= 0 ? store.apps[existingIdx] : undefined;
-
-      const accessPinInput = incoming.accessPinInput;
-      let accessPinHash = existing?.accessPinHash as string | undefined;
-      let accessPinSalt = existing?.accessPinSalt as string | undefined;
-
-      if (typeof accessPinInput === 'string' && accessPinInput.trim()) {
-        const cleanPin = accessPinInput.trim();
-        if (cleanPin.length < 4 || cleanPin.length > 32) {
-          res.status(400).json({ error: 'O código PIN deve possuir entre 4 e 32 caracteres.' });
-          return;
-        }
-        const hashed = hashAppPin(cleanPin);
-        accessPinSalt = hashed.salt;
-        accessPinHash = hashed.hash;
-      } else if (incoming.hasAccessPin === false) {
-        accessPinHash = undefined;
-        accessPinSalt = undefined;
-      }
+      const cleanSlug = resolveUniqueSlug(baseSlug, id, store.apps);
 
       const sanitizedLinks = Array.isArray(incoming.externalLinks)
         ? incoming.externalLinks
@@ -849,23 +2092,47 @@ async function startServer() {
             }))
         : (existing?.externalLinks ?? []);
 
-      const scopeType =
-        incoming.scopeType === 'equipment' || incoming.scopeType === 'category' || incoming.scopeType === 'content'
-          ? incoming.scopeType
-          : (existing?.scopeType ?? 'equipment');
-
       const accessMode =
-        incoming.accessMode === 'public' || incoming.accessMode === 'private' || incoming.accessMode === 'restricted'
+        incoming.accessMode === 'public' ||
+        incoming.accessMode === 'authenticated' ||
+        incoming.accessMode === 'private'
           ? incoming.accessMode
+          : existing?.accessMode === 'restricted'
+          ? 'public'
           : (existing?.accessMode ?? 'public');
 
+      const resolvedTargetId = targetId || String(existing?.targetId ?? '');
+      const resolvedTargetLabel =
+        typeof incoming.targetLabel === 'string' && incoming.targetLabel.trim()
+          ? incoming.targetLabel.slice(0, 120)
+          : String(existing?.targetLabel ?? appName);
+
+      const publicationCode = buildPublicationCode(
+        resolvedTargetLabel,
+        resolvedTargetId,
+        store.apps.filter((a) => String(a.id) !== id),
+        incoming.publicationCode || existing?.publicationCode
+      );
+
       const now = new Date().toISOString();
+      const resolvedOwnerId =
+        typeof existing?.ownerId === 'string' && existing.ownerId ? existing.ownerId : user.id;
+      const resolvedOwnerRole =
+        user.role === 'admin'
+          ? 'admin'
+          : typeof existing?.ownerRole === 'string' && existing.ownerRole
+          ? existing.ownerRole
+          : user.role;
+
       const record: Record<string, unknown> = {
         id,
+        publicationCode,
         slug: cleanSlug,
         scopeType,
-        targetId: typeof incoming.targetId === 'string' ? incoming.targetId.slice(0, 120) : (existing?.targetId ?? ''),
-        targetLabel: typeof incoming.targetLabel === 'string' ? incoming.targetLabel.slice(0, 120) : (existing?.targetLabel ?? appName),
+        targetId: resolvedTargetId,
+        targetLabel: resolvedTargetLabel,
+        ownerId: resolvedOwnerId,
+        ownerRole: resolvedOwnerRole,
         appName,
         shortName: typeof incoming.shortName === 'string' ? incoming.shortName.trim().slice(0, 12) : (existing?.shortName ?? 'Lion App'),
         subtitle: typeof incoming.subtitle === 'string' ? incoming.subtitle.trim().slice(0, 120) : (existing?.subtitle ?? 'Technical Training Application'),
@@ -881,6 +2148,15 @@ async function startServer() {
           incoming.selectedEquipmentData && typeof incoming.selectedEquipmentData === 'object'
             ? incoming.selectedEquipmentData
             : existing?.selectedEquipmentData,
+        allowedComponentIds: Array.isArray(incoming.allowedComponentIds)
+          ? incoming.allowedComponentIds.filter((c): c is string => typeof c === 'string').slice(0, 500)
+          : existing?.allowedComponentIds,
+        allowedAttachmentIds: Array.isArray(incoming.allowedAttachmentIds)
+          ? incoming.allowedAttachmentIds.filter((c): c is string => typeof c === 'string').slice(0, 500)
+          : existing?.allowedAttachmentIds,
+        allowedUserIds: Array.isArray(incoming.allowedUserIds)
+          ? incoming.allowedUserIds.filter((c): c is string => typeof c === 'string').slice(0, 500)
+          : existing?.allowedUserIds,
         enabledSections: Array.isArray(incoming.enabledSections)
           ? incoming.enabledSections.filter((s): s is string => typeof s === 'string').slice(0, 20)
           : existing?.enabledSections,
@@ -891,17 +2167,19 @@ async function startServer() {
         published: typeof incoming.published === 'boolean' ? incoming.published : (typeof existing?.published === 'boolean' ? existing.published : true),
         accessMode,
         allowedRoles: Array.isArray(incoming.allowedRoles)
-          ? incoming.allowedRoles.filter((r): r is string => ['admin', 'instructor', 'student', 'visitor'].includes(String(r)))
-          : (existing?.allowedRoles ?? ['admin', 'instructor', 'student', 'visitor']),
+          ? incoming.allowedRoles.filter((r): r is string => ['admin', 'instructor', 'user', 'student', 'visitor'].includes(String(r)))
+          : (existing?.allowedRoles ?? ['admin', 'instructor', 'user', 'student', 'visitor']),
         expiresAt: typeof incoming.expiresAt === 'string' ? incoming.expiresAt.slice(0, 40) : existing?.expiresAt,
         librarySyncVersion: typeof incoming.librarySyncVersion === 'string' ? incoming.librarySyncVersion.slice(0, 40) : existing?.librarySyncVersion,
         shareUrl: typeof incoming.shareUrl === 'string' && isValidSafeHttpUrl(incoming.shareUrl) ? incoming.shareUrl.slice(0, 500) : existing?.shareUrl,
         qrCodeImage: typeof incoming.qrCodeImage === 'string' && incoming.qrCodeImage.startsWith('data:image/') ? incoming.qrCodeImage.slice(0, 300_000) : (existing?.qrCodeImage ?? ''),
-        createdBy: typeof existing?.createdBy === 'string' ? existing.createdBy : (typeof incoming.createdBy === 'string' ? incoming.createdBy.slice(0, 80) : 'Administrador'),
+        createdBy:
+          user.role === 'admin' && typeof incoming.createdBy === 'string' && incoming.createdBy.trim()
+            ? incoming.createdBy.trim().slice(0, 100)
+            : typeof existing?.createdBy === 'string'
+            ? existing.createdBy
+            : user.name,
         createdAt: typeof existing?.createdAt === 'string' ? existing.createdAt : now,
-        accessPinHash,
-        accessPinSalt,
-        hasAccessPin: Boolean(accessPinHash && accessPinSalt),
         accessCount: typeof existing?.accessCount === 'number' ? existing.accessCount : 0,
         lastAccessedAt: existing?.lastAccessedAt,
         updatedAt: now,
@@ -913,16 +2191,13 @@ async function startServer() {
         store.apps.unshift(record);
       }
 
-      // Remove from tombstones if same ID was intentionally recreated
       store.deletedEntries = store.deletedEntries.filter((d) => d.id !== id);
       store.deletedIds = store.deletedEntries.map((d) => d.id);
 
       writeStore(store);
 
       if (githubStorageService.isConfigured()) {
-        githubStorageService.syncStore(store, String(record.createdBy || 'App Builder')).catch(() => {
-          // Local store preserved; manual/next sync reconciles
-        });
+        githubStorageService.syncStore(store, String(record.createdBy || 'App Builder')).catch(() => {});
       }
 
       res.json({ ok: true, app: sanitizeAppForClient(record) });
@@ -933,9 +2208,18 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/apps/:id', (req, res) => {
+  app.delete('/api/apps/:id', requireCentralAccess, (req: AuthenticatedRequest, res) => {
     const id = String(req.params.id || '').trim();
     const store = ensureStore();
+    const existing = store.apps.find((a) => String(a.id) === id);
+    const user = req.authUser!;
+    if (user.role !== 'admin') {
+      const perms = getInstructorScope(user);
+      if (!perms.canGenerateApps || !existing || String(existing.ownerId || '') !== user.id) {
+        res.status(403).json({ error: 'Apenas o administrador ou criador autorizado pode excluir este aplicativo.' });
+        return;
+      }
+    }
     store.apps = store.apps.filter((a) => String(a.id) !== id);
     store.deletedEntries = mergeDeletedEntries(store.deletedEntries, id ? [id] : []);
     store.deletedIds = store.deletedEntries.map((d) => d.id);
@@ -958,6 +2242,11 @@ async function startServer() {
     }
 
     const appRec = store.apps[idx];
+    if (appRec.published !== true || isAppExpired(appRec)) {
+      res.status(403).json({ error: 'Aplicativo despublicado ou expirado.' });
+      return;
+    }
+
     const now = new Date().toISOString();
     const nextCount = (typeof appRec.accessCount === 'number' ? appRec.accessCount : 0) + 1;
     store.apps[idx] = {
@@ -977,7 +2266,7 @@ async function startServer() {
       appId: String(appRec.id),
       appName: String(appRec.appName || body.appName || 'Aplicativo'),
       deviceType,
-      userRole: typeof body.userRole === 'string' ? body.userRole.slice(0, 24) : 'visitor',
+      userRole: typeof body.userRole === 'string' ? body.userRole.slice(0, 24) : 'user',
       actorName: typeof body.actorName === 'string' ? body.actorName.slice(0, 80) : 'Usuário de Campo',
       accessedAt: now,
     };
@@ -987,40 +2276,9 @@ async function startServer() {
     res.json({ ok: true, accessCount: nextCount, log: logEntry });
   });
 
-  app.post('/api/apps/:id/verify-access', pinVerifyLimiter.middleware, (req, res) => {
-    const id = String(req.params.id || '').trim();
-    const body = (req.body || {}) as { pin?: string };
-    const pin = typeof body.pin === 'string' ? body.pin.trim() : '';
-    const store = ensureStore();
-    const appRec = store.apps.find((a) => String(a.id) === id || String(a.slug) === id);
-    if (!appRec) {
-      res.status(404).json({ ok: false, error: 'Aplicativo não encontrado.' });
-      return;
-    }
-
-    if (typeof appRec.expiresAt === 'string' && appRec.expiresAt.trim()) {
-      const expiry = Date.parse(appRec.expiresAt);
-      if (!Number.isNaN(expiry) && Date.now() > expiry) {
-        res.status(403).json({ ok: false, error: 'O link de acesso deste aplicativo expirou.' });
-        return;
-      }
-    }
-
-    const hash = typeof appRec.accessPinHash === 'string' ? appRec.accessPinHash : '';
-    const salt = typeof appRec.accessPinSalt === 'string' ? appRec.accessPinSalt : '';
-    if (hash && salt) {
-      if (!pin || !verifyAppPinHash(pin, salt, hash)) {
-        res.status(401).json({ ok: false, error: 'Código PIN incorreto ou não autorizado.' });
-        return;
-      }
-    }
-
-    pinVerifyLimiter.reset(`${req.ip || 'unknown'}:${id}`);
-    res.json({ ok: true });
-  });
-
-  app.post('/api/sync', async (req, res) => {
+  app.post('/api/sync', requireCentralAccess, async (req: AuthenticatedRequest, res) => {
     try {
+      const user = req.authUser!;
       const body = stripDangerousKeys(req.body || {}) as {
         contents?: Record<string, unknown>[];
         equipment?: Record<string, unknown>[];
@@ -1040,6 +2298,54 @@ async function startServer() {
 
       const store = ensureStore();
       const incomingDeleted = Array.isArray(deletedIds) ? deletedIds.map((d) => String(d)) : [];
+
+      if (user.role === 'instructor') {
+        const perms = getInstructorScope(user);
+        const liveIds = new Set([
+          ...store.equipment.map((e) => String(e.id || '')),
+          ...store.contents.map((c) => String(c.id || '')),
+          ...store.categories.map((c) => String(c.id || '')),
+        ]);
+        const attemptingLiveDelete = incomingDeleted.some((id) => liveIds.has(id));
+        if (attemptingLiveDelete) {
+          res.status(403).json({
+            error: 'Instrutores não têm permissão para excluir itens da base central.',
+          });
+          return;
+        }
+        if (Array.isArray(equipment) && equipment.length > 0) {
+          const existingEqById = new Map(store.equipment.map((e) => [String(e.id || ''), e]));
+          for (const incEq of equipment) {
+            const eqId = String(incEq?.id || '');
+            if (!eqId) continue;
+            const prev = existingEqById.get(eqId);
+            const changed = !prev || JSON.stringify(prev) !== JSON.stringify(incEq);
+            if (changed) {
+              if (!perms.canManageEquipment || !canUserAccessEquipment(user, eqId)) {
+                res.status(403).json({
+                  error: 'Instrutor sem permissão para cadastrar ou editar este equipamento.',
+                });
+                return;
+              }
+            }
+          }
+        }
+        if (Array.isArray(contents) && contents.length > 0 && !perms.canManageTrainings) {
+          const existingContentById = new Map(store.contents.map((c) => [String(c.id || ''), c]));
+          const modifiedContent = contents.some((c) => {
+            const cid = String(c?.id || '');
+            const prev = existingContentById.get(cid);
+            return !prev || JSON.stringify(prev) !== JSON.stringify(c);
+          });
+          if (modifiedContent) {
+            res.status(403).json({
+              error: 'Instrutor sem permissão para cadastrar ou editar treinamentos.',
+            });
+            return;
+          }
+        }
+      }
+
       const mergedTombstones = mergeDeletedEntries(store.deletedEntries, incomingDeleted);
       const tombstoneTimeMap = new Map<string, number>();
       for (const t of mergedTombstones) {
@@ -1054,7 +2360,6 @@ async function startServer() {
         return itemTs === 0 || delTs >= itemTs;
       };
 
-      // Merge contents with conflict resolution by updatedAt timestamp + tombstone enforcement
       const contentMap = new Map<string, Record<string, unknown>>();
       for (const item of store.contents) {
         const id = String(item.id || '');
@@ -1081,7 +2386,6 @@ async function startServer() {
         }
       }
 
-      // Merge equipment with conflict resolution by updatedAt timestamp + tombstone enforcement
       const eqMap = new Map<string, Record<string, unknown>>();
       for (const item of store.equipment) {
         const id = String(item.id || '');
@@ -1105,30 +2409,32 @@ async function startServer() {
         }
       }
 
-      // Merge categories (respecting deletedIds tombstones so deleted categories never resurrect)
+      // Only Admin modifies categories and platform customization
       const catMap = new Map<string, Record<string, unknown>>();
       for (const item of store.categories) {
         const id = String(item.id || '');
         if (id && !isTombstoned(id, item)) catMap.set(id, item);
       }
-      for (const incoming of Array.isArray(categories) ? categories : []) {
-        if (!incoming || typeof incoming !== 'object') continue;
-        const id = String(incoming.id || '');
-        if (id && !isTombstoned(id, incoming)) catMap.set(id, incoming);
-      }
-
-      // Merge appCustomization by updatedAt timestamp
-      const cleanIncomingCustom = sanitizeCustomizationPayload(appCustomization);
-      let mergedCustom = store.appCustomization;
-      if (cleanIncomingCustom) {
-        const existingCustomTs = Date.parse(String(store.appCustomization?.updatedAt || '')) || 0;
-        const incomingCustomTs = Date.parse(String(cleanIncomingCustom.updatedAt || '')) || 0;
-        if (!mergedCustom || incomingCustomTs >= existingCustomTs) {
-          mergedCustom = cleanIncomingCustom;
+      if (user.role === 'admin') {
+        for (const incoming of Array.isArray(categories) ? categories : []) {
+          if (!incoming || typeof incoming !== 'object') continue;
+          const id = String(incoming.id || '');
+          if (id && !isTombstoned(id, incoming)) catMap.set(id, incoming);
         }
       }
 
-      // Merge audit logs (latest 300)
+      let mergedCustom = store.appCustomization;
+      if (user.role === 'admin') {
+        const cleanIncomingCustom = sanitizeCustomizationPayload(appCustomization);
+        if (cleanIncomingCustom) {
+          const existingCustomTs = Date.parse(String(store.appCustomization?.updatedAt || '')) || 0;
+          const incomingCustomTs = Date.parse(String(cleanIncomingCustom.updatedAt || '')) || 0;
+          if (!mergedCustom || incomingCustomTs >= existingCustomTs) {
+            mergedCustom = cleanIncomingCustom;
+          }
+        }
+      }
+
       const logMap = new Map<string, Record<string, unknown>>();
       for (const log of [...store.auditLogs, ...(Array.isArray(auditLogs) ? auditLogs : [])]) {
         if (!log || typeof log !== 'object') continue;
@@ -1154,10 +2460,16 @@ async function startServer() {
 
       writeStore(updated);
 
-      let githubSync: { synced: boolean; updatedFiles?: string[]; error?: string } = {
+      let githubSync: {
+        synced: boolean;
+        updatedFiles?: string[];
+        commitSha?: string;
+        error?: string;
+        code?: string;
+      } = {
         synced: false,
       };
-      if (githubStorageService.isConfigured()) {
+      if (githubStorageService.isConfigured() && user.role === 'admin') {
         try {
           const ghRes = await githubStorageService.syncStore(updated, 'Sincronização Plataforma');
           updated = {
@@ -1169,14 +2481,18 @@ async function startServer() {
             lastSyncedAt: ghRes.merged.lastSyncedAt,
           };
           writeStore(updated);
+          const commitShas = ghRes.summary.commitShas || [];
           githubSync = {
             synced: true,
             updatedFiles: ghRes.summary.updatedFiles,
+            commitSha: commitShas[commitShas.length - 1],
           };
         } catch (ghErr) {
+          const classified = classifyGitHubLibraryError(ghErr);
           githubSync = {
             synced: false,
-            error: ghErr instanceof Error ? ghErr.message : 'Falha ao espelhar alterações no GitHub.',
+            error: classified.message,
+            code: classified.code,
           };
         }
       }
@@ -1185,6 +2501,8 @@ async function startServer() {
         ...updated,
         apps: updated.apps.map(sanitizeAppForClient),
         conflicts,
+        counts: computeLibraryCounts(updated),
+        source: githubSync.synced ? 'GitHub' : 'Cache Local',
         githubSync,
       });
     } catch (error) {
@@ -1195,7 +2513,7 @@ async function startServer() {
   });
 
   // ============================================================================
-  // GITHUB PERSISTENCE, VERSIONING & BACKUP/RESTORE ROUTES
+  // GITHUB PERSISTENCE, VERSIONING & BACKUP/RESTORE ROUTES (Admin ONLY)
   // ============================================================================
   const githubWriteLimiter = createRateLimiter({
     windowMs: 60 * 1000,
@@ -1216,7 +2534,7 @@ async function startServer() {
 
   const ALLOWED_GH_COLLECTIONS = new Set<string>(['equipment', 'contents', 'categories', 'apps', 'auditLogs']);
 
-  app.get('/api/github/status', (_req, res) => {
+  app.get('/api/github/status', requireAdminOnly, (_req, res) => {
     const status = githubStorageService.getStatus();
     const localBackups = listLocalBackupSnapshots();
     res.json({
@@ -1225,12 +2543,12 @@ async function startServer() {
     });
   });
 
-  app.post('/api/github/health', async (_req, res) => {
+  app.post('/api/github/health', requireAdminOnly, async (_req, res) => {
     const health = await githubStorageService.healthCheck();
     res.status(health.ok ? 200 : health.configured ? 502 : 200).json(health);
   });
 
-  app.post('/api/github/initialize', githubWriteLimiter.middleware, async (req, res) => {
+  app.post('/api/github/initialize', requireAdminOnly, githubWriteLimiter.middleware, async (req, res) => {
     try {
       const store = ensureStore();
       const actor = typeof req.body?.actor === 'string' ? req.body.actor.slice(0, 80) : 'Administrador';
@@ -1241,7 +2559,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/github/sync', githubWriteLimiter.middleware, async (req, res) => {
+  app.post('/api/github/sync', requireAdminOnly, githubWriteLimiter.middleware, async (req, res) => {
     try {
       const store = ensureStore();
       const actor = typeof req.body?.actor === 'string' ? req.body.actor.slice(0, 80) : 'Sincronização Manual';
@@ -1268,7 +2586,7 @@ async function startServer() {
     }
   });
 
-  app.get('/api/github/records/:collection', async (req, res) => {
+  app.get('/api/github/records/:collection', requireAdminOnly, async (req, res) => {
     try {
       const collection = String(req.params.collection || '') as GitHubCollectionName;
       if (!ALLOWED_GH_COLLECTIONS.has(collection)) {
@@ -1285,7 +2603,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/github/records/:collection', githubWriteLimiter.middleware, async (req, res) => {
+  app.post('/api/github/records/:collection', requireAdminOnly, githubWriteLimiter.middleware, async (req, res) => {
     try {
       const collection = String(req.params.collection || '');
       if (!ALLOWED_GH_COLLECTIONS.has(collection) || collection === 'auditLogs') {
@@ -1311,7 +2629,7 @@ async function startServer() {
     }
   });
 
-  app.put('/api/github/records/:collection/:id', githubWriteLimiter.middleware, async (req, res) => {
+  app.put('/api/github/records/:collection/:id', requireAdminOnly, githubWriteLimiter.middleware, async (req, res) => {
     try {
       const collection = String(req.params.collection || '');
       const id = String(req.params.id || '').trim();
@@ -1339,7 +2657,7 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/github/records/:collection/:id', githubWriteLimiter.middleware, async (req, res) => {
+  app.delete('/api/github/records/:collection/:id', requireAdminOnly, githubWriteLimiter.middleware, async (req, res) => {
     try {
       const collection = String(req.params.collection || '');
       const id = String(req.params.id || '').trim();
@@ -1359,7 +2677,7 @@ async function startServer() {
     }
   });
 
-  app.get('/api/github/history', async (req, res) => {
+  app.get('/api/github/history', requireAdminOnly, async (req, res) => {
     try {
       const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 20));
       if (!githubStorageService.isConfigured()) {
@@ -1384,7 +2702,7 @@ async function startServer() {
     }
   });
 
-  app.get('/api/github/backups', async (_req, res) => {
+  app.get('/api/github/backups', requireAdminOnly, async (_req, res) => {
     try {
       const localBackups = listLocalBackupSnapshots();
       let remoteBackups: GitHubBackupMetadata[] = [];
@@ -1409,7 +2727,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/github/backups', githubWriteLimiter.middleware, async (req, res) => {
+  app.post('/api/github/backups', requireAdminOnly, githubWriteLimiter.middleware, async (req, res) => {
     try {
       const body = stripDangerousKeys(req.body || {}) as { label?: string; actor?: string };
       const label = typeof body.label === 'string' && body.label.trim() ? body.label.trim() : 'Backup Manual';
@@ -1440,7 +2758,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/github/backups/restore', githubWriteLimiter.middleware, async (req, res) => {
+  app.post('/api/github/backups/restore', requireAdminOnly, githubWriteLimiter.middleware, async (req, res) => {
     try {
       const body = stripDangerousKeys(req.body || {}) as {
         backupId?: string;
@@ -1506,7 +2824,7 @@ async function startServer() {
     }
   });
 
-  app.get('/api/backups/export', (_req, res) => {
+  app.get('/api/backups/export', requireAdminOnly, (_req, res) => {
     const store = ensureStore();
     const exportPayload = {
       exportedAt: new Date().toISOString(),
@@ -1523,7 +2841,7 @@ async function startServer() {
     res.send(JSON.stringify(exportPayload, null, 2));
   });
 
-  app.post('/api/images/generate', aiEndpointLimiter.middleware, async (req, res) => {
+  app.post('/api/images/generate', requireCentralAccess, aiEndpointLimiter.middleware, async (req, res) => {
     try {
       const { prompt, aspectRatio, imageSize, sourceImageBase64, sourceImageMimeType } = (req.body || {}) as {
         prompt?: string;
@@ -1618,7 +2936,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/3d/generate-from-attachment', aiEndpointLimiter.middleware, async (req, res) => {
+  app.post('/api/3d/generate-from-attachment', requireCentralAccess, aiEndpointLimiter.middleware, async (req, res) => {
     try {
       const {
         fileName,
@@ -1841,6 +3159,10 @@ async function startServer() {
     }
   });
 
+  return app;
+}
+
+export function attachApiErrorHandlers(app: express.Express): void {
   // Never swallow unmatched /api/* routes into SPA index.html
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'Endpoint de API não encontrado.' });
@@ -1863,6 +3185,11 @@ async function startServer() {
     }
     next(err);
   });
+}
+
+async function startServer() {
+  const app = createApiApp();
+  attachApiErrorHandlers(app);
 
   const httpServer = http.createServer(app);
 
@@ -1951,7 +3278,9 @@ export { ErrorOverlay, createHotContext, injectQuery, removeStyle, updateStyle }
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+if (process.env.LION_DISABLE_AUTOSTART !== '1') {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}

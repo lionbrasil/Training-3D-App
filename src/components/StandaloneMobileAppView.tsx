@@ -51,11 +51,18 @@ import {
   applyScopedManifestToDocument,
   autoDiscoverAppResources,
   recordAppAccessOnServer,
-  verifyRestrictedAppPin,
 } from '../services/scopedAppService';
+import { buildAppAssetUrl } from '../services/authService';
 import { HERO_MINING_IMAGE } from '../constants/defaults';
 import { openExternalLinkSafely, validateSafeUrl } from '../utils/security';
-import { cacheAssetOffline, fetchUrlAsDataUrl, getOfflineCachedAsset } from '../db/indexedDb';
+import {
+  cacheAssetOffline,
+  fetchUrlAsDataUrl,
+  getAllBinary3DAssetIdsLocal,
+  getOfflineCachedAsset,
+  saveBinary3DAssetLocal,
+} from '../db/indexedDb';
+import { resolveAssetOfflineAvailability } from '../utils/mobile3dUtils';
 import { Equipment3DViewer, Equipment3DViewerHandle } from './Equipment3DViewer';
 import { ErrorBoundary } from './ErrorBoundary';
 import {
@@ -75,7 +82,10 @@ interface StandaloneMobileAppViewProps {
   userRole: UserRole;
   actorName: string;
   isPreviewMode?: boolean;
+  deviceMode?: 'auto' | 'mobile' | 'desktop';
   onExitApp: () => void;
+  onBackToVisitorPortal?: () => void;
+  backButtonLabel?: string;
   onUpdateEquipment: (eq: EquipmentModel, auditAction?: string) => Promise<void>;
   onOpenDetail: (content: TrainingContent) => void;
   onNotify: (msg: string, type?: 'success' | 'error' | 'info') => void;
@@ -170,7 +180,10 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
   userRole,
   actorName,
   isPreviewMode = false,
+  deviceMode = 'auto',
   onExitApp,
+  onBackToVisitorPortal,
+  backButtonLabel,
   onUpdateEquipment,
   onOpenDetail,
   onNotify,
@@ -182,12 +195,6 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
   const [activeSection, setActiveSection] = useState<'home' | AppModuleSectionId>('home');
   const [showInstallModal, setShowInstallModal] = useState(false);
   const [showQrModal, setShowQrModal] = useState(false);
-
-  // Access Gate State
-  const [pinInput, setPinInput] = useState('');
-  const [pinError, setPinError] = useState<string | null>(null);
-  const [verifyingPin, setVerifyingPin] = useState(false);
-  const [pinVerified, setPinVerified] = useState(!pkg.hasAccessPin || isPreviewMode);
 
   // 3D Viewer State
   const viewerRef = useRef<Equipment3DViewerHandle | null>(null);
@@ -202,6 +209,7 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
   const [offlineDownloading, setOfflineDownloading] = useState(false);
   const [offlineSelectedIds, setOfflineSelectedIds] = useState<string[]>([]);
   const [cachedIds, setCachedIds] = useState<Set<string>>(new Set());
+  const [cached3DAssetIds, setCached3DAssetIds] = useState<Set<string>>(new Set());
   const [storageEstimate, setStorageEstimate] = useState<{ usage: number; quota: number } | null>(
     null
   );
@@ -271,23 +279,33 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
 
   const roleAllowed = useMemo(() => {
     if (isPreviewMode || pkg.accessMode === 'public') return true;
-    return pkg.allowedRoles.includes(userRole);
+    if (pkg.accessMode === 'authenticated') {
+      return userRole !== 'visitor';
+    }
+    return (
+      pkg.allowedRoles.includes(userRole) ||
+      (userRole === 'user' && pkg.allowedRoles.includes('student')) ||
+      (userRole === 'student' && pkg.allowedRoles.includes('user'))
+    );
   }, [isPreviewMode, pkg.accessMode, pkg.allowedRoles, userRole]);
 
   const accessBlockedReason = useMemo(() => {
     if (!pkg.published && !isPreviewMode) {
-      return 'Este aplicativo está temporariamente desativado pelo administrador.';
+      return 'Este aplicativo está temporariamente desativado ou foi revogado pelo administrador.';
     }
     if (isExpired && !isPreviewMode) {
       return 'O link exclusivo de acesso deste aplicativo expirou.';
     }
     if (!roleAllowed) {
-      return 'Seu perfil atual não possui permissão para acessar este aplicativo privado/restrito.';
+      return 'Seu perfil atual não possui permissão para acessar este aplicativo privado.';
     }
     return null;
   }, [pkg.published, isPreviewMode, isExpired, roleAllowed]);
 
-  const isUnlocked = !accessBlockedReason && pinVerified;
+  const effectiveWorkspaceMode: 'student' | 'instructor' =
+    userRole === 'admin' && isPreviewMode ? 'instructor' : 'student';
+
+  const isUnlocked = !accessBlockedReason;
 
   // Record access log once unlocked
   useEffect(() => {
@@ -327,7 +345,11 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
     ).then((hits) => {
       setCachedIds(new Set(hits.filter((x): x is string => Boolean(x))));
     });
-  }, [resources.scopedContents]);
+
+    getAllBinary3DAssetIdsLocal()
+      .then((ids) => setCached3DAssetIds(new Set(ids)))
+      .catch(() => undefined);
+  }, [resources.scopedContents, resources.model3DAssets.length]);
 
   const enabledSections = useMemo(() => {
     const allowed = new Set(pkg.enabledSections?.length ? pkg.enabledSections : ALL_APP_SECTIONS);
@@ -447,6 +469,40 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
       }
     }
 
+    const newlyCached3D = new Set(cached3DAssetIds);
+    for (const asset of resources.model3DAssets) {
+      if (
+        asset.sourceKind !== 'glb' &&
+        asset.sourceKind !== 'gltf' &&
+        asset.sourceKind !== 'stl' &&
+        asset.sourceKind !== 'obj'
+      ) {
+        continue;
+      }
+      if (newlyCached3D.has(asset.id)) continue;
+      try {
+        const rawUrl = asset.fileServerUrl || asset.fileDataUrl;
+        if (!rawUrl) continue;
+        if (asset.fileServerUrl && !isOnline) continue;
+        const url = asset.fileServerUrl ? buildAppAssetUrl(asset.fileServerUrl, pkg.id) : rawUrl;
+        const res = await fetch(url, { credentials: 'include' });
+        if (!res.ok) continue;
+        const blob = await res.blob();
+        await saveBinary3DAssetLocal({
+          id: asset.id,
+          fileName: asset.fileName || `${asset.name}.glb`,
+          mimeType: blob.type || 'model/gltf-binary',
+          size: blob.size,
+          blob,
+          savedAt: new Date().toISOString(),
+        });
+        newlyCached3D.add(asset.id);
+      } catch {
+        // Keep partial package resilience when an individual 3D model fails to download
+      }
+    }
+    setCached3DAssetIds(newlyCached3D);
+
     setCachedIds(newlyCached);
     if (navigator.storage?.estimate) {
       const est = await navigator.storage.estimate();
@@ -477,20 +533,6 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
       onNotify('Link exclusivo do aplicativo copiado!', 'success');
     } catch {
       onNotify(pkg.shareUrl, 'info');
-    }
-  };
-
-  const handleVerifyPin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setPinError(null);
-    setVerifyingPin(true);
-    const res = await verifyRestrictedAppPin(pkg.id, pinInput);
-    setVerifyingPin(false);
-    if (res.ok) {
-      setPinVerified(true);
-      onNotify('Acesso autorizado!', 'success');
-    } else {
-      setPinError(res.error || 'PIN incorreto.');
     }
   };
 
@@ -532,14 +574,35 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
     <div className="min-h-screen bg-[#F5F7FA] dark:bg-[#0B1320] text-[#101B2D] dark:text-[#E9EDF2] flex flex-col pb-20">
       {/* Compact Standalone App Top Bar */}
       <header className="sticky top-0 z-40 h-14 bg-[#101B2D] text-white border-b border-white/10 px-3 sm:px-6 flex items-center justify-between gap-2">
-        <button
-          type="button"
-          onClick={() => (activeSection === 'home' ? onExitApp() : setActiveSection('home'))}
-          className="min-h-[44px] px-2.5 rounded-lg hover:bg-white/10 inline-flex items-center gap-1.5 text-xs font-semibold cursor-pointer shrink-0"
-        >
-          <ArrowLeft className="w-4 h-4 text-[#F28C28]" />
-          <span>{activeSection === 'home' ? 'Plataforma' : 'Início do App'}</span>
-        </button>
+        {activeSection !== 'home' || isPreviewMode || onBackToVisitorPortal ? (
+          <button
+            type="button"
+            onClick={() => {
+              if (activeSection !== 'home') {
+                setActiveSection('home');
+              } else if (isPreviewMode) {
+                onExitApp();
+              } else if (onBackToVisitorPortal) {
+                onBackToVisitorPortal();
+              }
+            }}
+            className="min-h-[44px] px-2.5 rounded-lg hover:bg-white/10 inline-flex items-center gap-1.5 text-xs font-semibold cursor-pointer shrink-0"
+          >
+            <ArrowLeft className="w-4 h-4 text-[#F28C28]" />
+            <span>
+              {activeSection === 'home'
+                ? isPreviewMode
+                  ? 'Voltar ao Editor'
+                  : backButtonLabel || 'Apps Publicados'
+                : 'Início do App'}
+            </span>
+          </button>
+        ) : (
+          <div className="min-h-[44px] px-1 inline-flex items-center gap-1.5 text-[11px] font-mono text-[#F28C28] shrink-0">
+            <ShieldCheck className="w-4 h-4" />
+            <span className="hidden sm:inline">{pkg.publicationCode || 'APP ISOLADO'}</span>
+          </div>
+        )}
 
         <div className="min-w-0 text-center flex-1">
           <span className="font-display font-bold text-sm truncate block">
@@ -595,47 +658,20 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
             <p className="text-sm text-slate-600 dark:text-[#9FB0C7] leading-relaxed">
               {accessBlockedReason}
             </p>
-            <button
-              type="button"
-              onClick={onExitApp}
-              className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#101B2D] text-white text-xs font-bold cursor-pointer"
-            >
-              Voltar para a Plataforma Principal
-            </button>
-          </div>
-        ) : !pinVerified ? (
-          <form
-            onSubmit={handleVerifyPin}
-            className="bg-white dark:bg-[#131E2E] rounded-2xl border border-slate-200 dark:border-[#2A394E] p-6 sm:p-8 space-y-4 max-w-md mx-auto mt-8"
-          >
-            <div className="w-12 h-12 rounded-2xl bg-[#101B2D] text-[#F28C28] flex items-center justify-center">
-              <Lock className="w-6 h-6" />
-            </div>
-            <div>
-              <h1 className="font-display text-lg font-bold">{pkg.appName}</h1>
-              <p className="text-xs text-slate-500 dark:text-[#9FB0C7] mt-1">
-                Este aplicativo é protegido por código PIN de acesso. Solicite ao instrutor ou administrador.
+            {isPreviewMode ? (
+              <button
+                type="button"
+                onClick={onExitApp}
+                className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#101B2D] text-white text-xs font-bold cursor-pointer"
+              >
+                Voltar ao Editor
+              </button>
+            ) : (
+              <p className="text-[11px] font-mono text-slate-500 dark:text-[#9FB0C7] pt-1">
+                Código: {pkg.publicationCode || pkg.slug} · Solicite autorização ao administrador responsável.
               </p>
-            </div>
-            <input
-              type="password"
-              value={pinInput}
-              onChange={(e) => setPinInput(e.target.value)}
-              placeholder="Digite o PIN de acesso"
-              required
-              className="w-full min-h-[48px] px-4 rounded-xl border border-slate-200 dark:border-[#2A394E] bg-slate-50 dark:bg-[#1B2738] text-base"
-            />
-            {pinError && (
-              <p className="text-xs text-red-600 dark:text-red-400 font-semibold">{pinError}</p>
             )}
-            <button
-              type="submit"
-              disabled={verifyingPin}
-              className="w-full min-h-[48px] rounded-xl bg-[#F28C28] hover:bg-[#e07d1d] text-[#101B2D] text-sm font-bold cursor-pointer"
-            >
-              {verifyingPin ? 'Verificando...' : 'Desbloquear Aplicativo'}
-            </button>
-          </form>
+          </div>
         ) : activeSection === 'home' ? (
           <>
             {/* Dark Navy Machine Showcase Hero (Matched to Reference Architecture) */}
@@ -666,6 +702,12 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
 
                 {/* Quiet inline metadata (Zero-Pill Rule) */}
                 <p className="text-[11px] font-mono text-slate-400 mt-2.5 flex flex-wrap items-center justify-center gap-x-2 gap-y-1">
+                  {pkg.publicationCode && (
+                    <>
+                      <span className="text-[#F28C28]">{pkg.publicationCode}</span>
+                      <span>·</span>
+                    </>
+                  )}
                   <span>Versão v{pkg.version}</span>
                   <span>·</span>
                   <span>{resources.scopedContents.length} conteúdo(s)</span>
@@ -870,22 +912,36 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
               </div>
             </div>
 
-            {resources.model3DAssets.length > 1 && (
+            {resources.model3DAssets.length > 0 && (
               <div className="flex flex-wrap gap-2">
-                {resources.model3DAssets.map((asset) => (
-                  <button
-                    key={asset.id}
-                    type="button"
-                    onClick={() => setSelected3DAssetId(asset.id)}
-                    className={`min-h-[40px] px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer ${
-                      active3DAsset?.id === asset.id
-                        ? 'bg-[#101B2D] text-[#F28C28]'
-                        : 'bg-white dark:bg-[#131E2E] border border-slate-200 dark:border-[#2A394E]'
-                    }`}
-                  >
-                    {asset.name}
-                  </button>
-                ))}
+                {resources.model3DAssets.map((asset) => {
+                  const offlineInfo = resolveAssetOfflineAvailability(asset, cached3DAssetIds);
+                  return (
+                    <button
+                      key={asset.id}
+                      type="button"
+                      onClick={() => setSelected3DAssetId(asset.id)}
+                      className={`min-h-[48px] px-3 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center gap-2 cursor-pointer ${
+                        active3DAsset?.id === asset.id
+                          ? 'bg-[#101B2D] text-[#F28C28]'
+                          : 'bg-white dark:bg-[#131E2E] border border-slate-200 dark:border-[#2A394E]'
+                      }`}
+                    >
+                      <span>{asset.name}</span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                          offlineInfo.availability === 'offline_ready'
+                            ? 'bg-emerald-500/20 text-emerald-400'
+                            : offlineInfo.availability === 'local_device'
+                            ? 'bg-sky-500/20 text-sky-300'
+                            : 'bg-amber-500/20 text-amber-300'
+                        }`}
+                      >
+                        {offlineInfo.label}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             )}
 
@@ -908,7 +964,17 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
                   selectedComponentId={selectedComponentId}
                   selectedAnnotationId={activeContentObject?.id || null}
                   xrayMode={xrayMode}
-                  workspaceMode={userRole === 'student' ? 'student' : 'instructor'}
+                  workspaceMode={effectiveWorkspaceMode}
+                  deviceMode={deviceMode}
+                  activeAppId={pkg.id}
+                  offlineCachedIds={cached3DAssetIds}
+                  onAssetCachedOffline={(assetId) => {
+                    setCached3DAssetIds((prev) => {
+                      const next = new Set(prev);
+                      next.add(assetId);
+                      return next;
+                    });
+                  }}
                   interactionSettings={
                     effectiveTrainingProject?.interactionSettings || DEFAULT_INTERACTION_SETTINGS
                   }
@@ -1531,7 +1597,7 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
         <ComponentInspectionDrawer
           component={selectedComponentInfo}
           metadata={effectiveTrainingProject?.components?.[selectedComponentInfo.componentId]}
-          workspaceMode={userRole === 'student' ? 'student' : 'instructor'}
+          workspaceMode={effectiveWorkspaceMode}
           onClose={() => setInspectionOpen(false)}
           onSaveMetadata={handleSaveComponentMetadata}
           onNotify={onNotify}

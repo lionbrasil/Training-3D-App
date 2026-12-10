@@ -1,4 +1,5 @@
 import { parseJsonResponseSafe } from '../utils/security';
+import { buildAuthHeaders } from './authService';
 
 export interface Ai3DBlueprintResult {
   blueprint: {
@@ -25,7 +26,8 @@ export async function generateAi3DFromAttachment(params: {
 }): Promise<Ai3DBlueprintResult> {
   const res = await fetch('/api/3d/generate-from-attachment', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(params),
   });
 

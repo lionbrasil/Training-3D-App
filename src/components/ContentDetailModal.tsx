@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { AttachmentFile, TrainingContent } from '../types/mining';
 import { openExternalLinkSafely, validateSafeUrl, validateUploadedFile } from '../utils/security';
+import { buildAppAssetUrl } from '../services/authService';
 
 interface ContentDetailModalProps {
   content: TrainingContent;
@@ -163,7 +164,7 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
               <div className="relative rounded-xl overflow-hidden border border-slate-200 dark:border-[#2A394E] bg-[#101B2D] aspect-[4/3]">
                 {content.coverImage && !coverImgError ? (
                   <img
-                    src={content.coverImage}
+                    src={buildAppAssetUrl(content.coverImage)}
                     alt={content.title}
                     referrerPolicy="no-referrer"
                     onError={() => setCoverImgError(true)}
@@ -207,7 +208,7 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
               <div className="relative rounded-xl overflow-hidden border border-slate-200 dark:border-[#2A394E] bg-[#101B2D] aspect-[4/3]">
                 {content.relatedImage && !relatedImgError ? (
                   <img
-                    src={content.relatedImage}
+                    src={buildAppAssetUrl(content.relatedImage)}
                     alt={`Componente — ${content.equipmentModel}`}
                     referrerPolicy="no-referrer"
                     onError={() => setRelatedImgError(true)}
@@ -442,7 +443,7 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
                       )}
                       {att.dataUrl && (
                         <a
-                          href={att.dataUrl}
+                          href={buildAppAssetUrl(att.dataUrl)}
                           download={att.name}
                           className="px-3 py-1.5 rounded-lg bg-[#101B2D] dark:bg-[#202A36] text-white text-xs font-medium hover:bg-[#202A36] dark:hover:bg-[#2A394E] inline-flex items-center gap-1"
                         >
@@ -470,13 +471,13 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
                 </div>
                 {previewAttachment.mimeType === 'application/pdf' ? (
                   <iframe
-                    src={previewAttachment.dataUrl}
+                    src={buildAppAssetUrl(previewAttachment.dataUrl)}
                     title={previewAttachment.name}
                     className="w-full h-[420px] bg-white"
                   />
                 ) : previewAttachment.mimeType.startsWith('image/') ? (
                   <img
-                    src={previewAttachment.dataUrl}
+                    src={buildAppAssetUrl(previewAttachment.dataUrl)}
                     alt={previewAttachment.name}
                     className="w-full max-h-[420px] object-contain bg-white dark:bg-[#0E1827]"
                   />

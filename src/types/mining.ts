@@ -1,4 +1,30 @@
-export type UserRole = 'admin' | 'instructor' | 'student';
+export type UserRole = 'admin' | 'instructor' | 'user' | 'student' | 'visitor';
+
+export type CanonicalUserRole = 'admin' | 'instructor' | 'user';
+
+export interface InstructorPermissions {
+  canViewCentralLibrary: boolean;
+  canManageEquipment: boolean;
+  canManageTrainings: boolean;
+  canGenerateApps: boolean;
+  allowedEquipmentIds: string[]; // Empty array with allEquipmentAccess=true means all; otherwise strict allowlist
+  allEquipmentAccess: boolean;
+}
+
+export interface ManagedUserRecord {
+  id: string;
+  name: string;
+  email: string;
+  username?: string;
+  role: CanonicalUserRole;
+  active: boolean;
+  authProvider: 'google';
+  instructorPermissions?: InstructorPermissions;
+  allowedAppIds?: string[];
+  createdAt: string;
+  updatedAt: string;
+  lastLoginAt?: string;
+}
 
 export type ContentAccessLevel = 'public' | 'restricted';
 
@@ -495,11 +521,14 @@ export interface UserSession {
   email: string;
   role: UserRole;
   isGoogleConnected: boolean;
+  instructorPermissions?: InstructorPermissions;
+  allowedAppIds?: string[];
+  authenticated?: boolean;
 }
 
 export type ScopedAppType = 'equipment' | 'category' | 'content';
 
-export type AppAccessMode = 'public' | 'private' | 'restricted';
+export type AppAccessMode = 'public' | 'authenticated' | 'private';
 
 export type AppModuleSectionId =
   | 'model3d'
@@ -544,10 +573,13 @@ export interface ScopedEquipmentDataSelection {
 
 export interface ScopedAppPackage {
   id: string;
+  publicationCode: string; // Ex.: APP_EX5600_001
   slug: string;
   scopeType: ScopedAppType;
   targetId: string;
   targetLabel: string;
+  ownerId?: string;
+  ownerRole?: UserRole;
   appName: string;
   shortName: string;
   subtitle?: string;
@@ -558,14 +590,15 @@ export interface ScopedAppPackage {
   bannerImageUrl?: string;
   selectedContentIds?: string[];
   selectedEquipmentData?: ScopedEquipmentDataSelection;
+  allowedComponentIds?: string[];
+  allowedAttachmentIds?: string[];
+  allowedUserIds?: string[];
   enabledSections?: AppModuleSectionId[];
   externalLinks?: AppExternalLinkItem[];
   version: number;
   published: boolean;
   accessMode: AppAccessMode;
   allowedRoles: Array<UserRole | 'visitor'>;
-  hasAccessPin?: boolean;
-  accessPinInput?: string;
   expiresAt?: string;
   accessCount: number;
   lastAccessedAt?: string;
@@ -575,4 +608,72 @@ export interface ScopedAppPackage {
   createdBy: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface PublicVisitorAppSummary {
+  id: string;
+  slug: string;
+  publicationCode?: string;
+  scopeType: ScopedAppType;
+  targetId: string;
+  targetLabel: string;
+  appName: string;
+  shortName: string;
+  subtitle?: string;
+  description: string;
+  accentColor?: string;
+  themeColor?: string;
+  iconUrl?: string;
+  bannerImageUrl?: string;
+  accessMode: AppAccessMode;
+  version: number;
+  createdBy?: string;
+  ownerRole?: UserRole;
+  updatedAt?: string;
+}
+
+export interface IsolatedAppBundle {
+  app: ScopedAppPackage;
+  equipment: EquipmentModel | null;
+  categories: TechnicalCategory[];
+  contents: TrainingContent[];
+  appScopeToken: string;
+  serverTime: string;
+}
+
+export type LibraryLifecycleStatus =
+  | 'initializing'
+  | 'connecting_github'
+  | 'syncing'
+  | 'loaded'
+  | 'offline_cache'
+  | 'connection_error'
+  | 'auth_error'
+  | 'read_error'
+  | 'sync_failed';
+
+export type LibraryDataOrigin =
+  | 'GitHub'
+  | 'Cache Local'
+  | 'Cache Offline IndexedDB'
+  | 'Padrão Inicial'
+  | 'Memória Temporária';
+
+export interface LibraryCounts {
+  equipment: number;
+  components: number;
+  trainings: number;
+  documents: number;
+  categories: number;
+}
+
+export interface LibraryGitHubState {
+  configured: boolean;
+  status: 'connected' | 'not_configured' | 'auth_error' | 'read_error' | 'connection_error';
+  owner?: string;
+  repo?: string;
+  branch?: string;
+  commitSha?: string | null;
+  error?: string;
+  code?: string;
 }

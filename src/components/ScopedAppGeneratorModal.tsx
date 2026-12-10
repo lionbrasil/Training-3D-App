@@ -7,6 +7,7 @@ import {
   FileText,
   Layers,
   Link2,
+  Lock,
   MessageCircle,
   Paperclip,
   QrCode,
@@ -21,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AppAccessMode,
   EquipmentModel,
   EquipmentSpecFieldKey,
   ScopedAppPackage,
@@ -28,12 +30,14 @@ import {
   ScopedEquipmentDataSelection,
   TechnicalCategory,
   TrainingContent,
+  UserRole,
 } from '../types/mining';
 import {
   applyScopedManifestToDocument,
   buildDefaultEquipmentDataSelection,
   countSelectedEquipmentDataItems,
   createScopedAppPackage,
+  generatePublicationCode,
 } from '../services/scopedAppService';
 import { usePWAInstall } from './PWAInstallControl';
 
@@ -48,8 +52,8 @@ interface ScopedAppGeneratorModalProps {
   initialTargetId?: string;
   initialSelectedContentIds?: string[];
   initialSelectedEquipmentData?: ScopedEquipmentDataSelection;
-  onSaveApp: (pkg: ScopedAppPackage) => void;
-  onDeleteApp: (appId: string) => void;
+  onSaveApp: (pkg: ScopedAppPackage) => Promise<void> | void;
+  onDeleteApp: (appId: string) => Promise<void> | void;
   onOpenScopedPreview: (pkg: ScopedAppPackage) => void;
   onClose: () => void;
   onNotify: (msg: string, type?: 'success' | 'error' | 'info') => void;
@@ -103,6 +107,16 @@ export const ScopedAppGeneratorModal: React.FC<ScopedAppGeneratorModalProps> = (
   );
   const [itemSearch, setItemSearch] = useState('');
   const [itemKindFilter, setItemKindFilter] = useState<'all' | 'manuals' | 'attachments' | 'links'>('all');
+  const [accessMode, setAccessMode] = useState<AppAccessMode>('public');
+  const [allowedRoles, setAllowedRoles] = useState<Array<UserRole | 'visitor'>>([
+    'admin',
+    'instructor',
+    'user',
+    'student',
+    'visitor',
+  ]);
+  const [expiresAt, setExpiresAt] = useState('');
+  const [published, setPublished] = useState(true);
   const [generating, setGenerating] = useState(false);
   const [activePackage, setActivePackage] = useState<ScopedAppPackage | null>(null);
   const [copied, setCopied] = useState(false);
@@ -193,6 +207,10 @@ export const ScopedAppGeneratorModal: React.FC<ScopedAppGeneratorModalProps> = (
         setShortName(existing.shortName);
         setDescription(existing.description);
         setCustomAccent(existing.accentColor || accentColor);
+        setAccessMode((existing.accessMode as string) === 'restricted' ? 'public' : existing.accessMode || 'public');
+        setAllowedRoles(existing.allowedRoles?.length ? existing.allowedRoles : ['admin', 'instructor', 'user', 'student', 'visitor']);
+        setExpiresAt(existing.expiresAt || '');
+        setPublished(existing.published);
         setActivePackage(existing);
       } else if (scopeType === 'equipment') {
         const eq = resolvedTarget as EquipmentModel;
@@ -202,6 +220,10 @@ export const ScopedAppGeneratorModal: React.FC<ScopedAppGeneratorModalProps> = (
           `App dedicado para o equipamento ${eq.manufacturer} ${eq.model}: manuais, links do Google Drive e diagnósticos.`
         );
         setCustomAccent(accentColor || '#F28C28');
+        setAccessMode('public');
+        setAllowedRoles(['admin', 'instructor', 'user', 'student', 'visitor']);
+        setExpiresAt('');
+        setPublished(true);
         setActivePackage(null);
       } else {
         const cat = resolvedTarget as TechnicalCategory;
@@ -211,6 +233,10 @@ export const ScopedAppGeneratorModal: React.FC<ScopedAppGeneratorModalProps> = (
           `App técnico dedicado à categoria ${cat.name}: procedimentos, manuais e links de campo.`
         );
         setCustomAccent(accentColor || '#F28C28');
+        setAccessMode('public');
+        setAllowedRoles(['admin', 'instructor', 'user', 'student', 'visitor']);
+        setExpiresAt('');
+        setPublished(true);
         setActivePackage(null);
       }
 
@@ -338,6 +364,12 @@ export const ScopedAppGeneratorModal: React.FC<ScopedAppGeneratorModalProps> = (
       );
       const pkg = await createScopedAppPackage({
         existingId: existing?.id,
+        publicationCode:
+          existing?.publicationCode ||
+          generatePublicationCode(
+            scopeType === 'equipment' ? selectedEquipment?.model || targetLabel : targetLabel,
+            savedApps.length + 1
+          ),
         scopeType,
         targetId,
         targetLabel,
@@ -351,6 +383,10 @@ export const ScopedAppGeneratorModal: React.FC<ScopedAppGeneratorModalProps> = (
         selectedContentIds,
         selectedEquipmentData:
           scopeType === 'equipment' ? selectedEquipmentData : undefined,
+        published,
+        accessMode,
+        allowedRoles,
+        expiresAt: expiresAt.trim() || undefined,
         createdBy: userName,
       });
 
@@ -365,16 +401,16 @@ export const ScopedAppGeneratorModal: React.FC<ScopedAppGeneratorModalProps> = (
         selectedEquipmentData: pkg.selectedEquipmentData,
       });
 
-      onSaveApp(pkg);
+      await onSaveApp(pkg);
       setActivePackage(pkg);
       onNotify(
         scopeType === 'equipment'
-          ? `App "${pkg.appName}" gerado com ${selectedEquipmentDataCount} dado(s) da máquina e ${selectedContentIds.length} conteúdo(s)!`
-          : `App "${pkg.appName}" gerado com ${selectedContentIds.length} arquivo(s) e QR Code!`,
+          ? `App "${pkg.appName}" gerado e publicado com ${selectedEquipmentDataCount} dado(s) da máquina e ${selectedContentIds.length} conteúdo(s)!`
+          : `App "${pkg.appName}" gerado e publicado com ${selectedContentIds.length} arquivo(s) e QR Code!`,
         'success'
       );
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Falha ao gerar aplicativo.', 'error');
+      onNotify(err instanceof Error ? err.message : 'Falha ao gerar e salvar aplicativo no servidor.', 'error');
     } finally {
       setGenerating(false);
     }
@@ -931,6 +967,65 @@ export const ScopedAppGeneratorModal: React.FC<ScopedAppGeneratorModalProps> = (
                 )}
               </div>
 
+              {/* 4. Security & Publishing Policy */}
+              <div className="rounded-xl border border-slate-200 dark:border-[#2A394E] bg-slate-50 dark:bg-[#1B2738] p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-[#101B2D] dark:text-[#E9EDF2] inline-flex items-center gap-1.5">
+                    <Lock className="w-3.5 h-3.5 text-[#F28C28]" />
+                    4. Política de Acesso & Publicação
+                  </span>
+                  <span className="text-[10px] font-mono text-slate-500">
+                    {activePackage?.publicationCode ||
+                      generatePublicationCode(shortName || targetId, savedApps.length + 1)}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                  {[
+                    { id: 'public', label: 'Visitante / QR' },
+                    { id: 'authenticated', label: 'Login Google' },
+                    { id: 'private', label: 'Privado (Perfis)' },
+                  ].map((mode) => (
+                    <button
+                      key={mode.id}
+                      type="button"
+                      onClick={() => setAccessMode(mode.id as AppAccessMode)}
+                      className={`min-h-[36px] px-2 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                        accessMode === mode.id
+                          ? 'bg-[#101B2D] text-[#F28C28] border-[#101B2D]'
+                          : 'bg-white dark:bg-[#131E2E] border-slate-200 dark:border-[#2A394E] text-slate-600 dark:text-[#9FB0C7]'
+                      }`}
+                    >
+                      {mode.label}
+                    </button>
+                  ))}
+                </div>
+
+                {accessMode !== 'public' && (
+                  <div className="pt-1">
+                    <label className="text-[11px] font-semibold block mb-1">
+                      Validade do Link (opcional)
+                    </label>
+                    <input
+                      type="date"
+                      value={expiresAt}
+                      onChange={(e) => setExpiresAt(e.target.value)}
+                      className="w-full min-h-[38px] px-2.5 rounded-lg border border-slate-200 dark:border-[#2A394E] bg-white dark:bg-[#131E2E] text-xs"
+                    />
+                  </div>
+                )}
+
+                <label className="inline-flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={published}
+                    onChange={(e) => setPublished(e.target.checked)}
+                    className="accent-[#F28C28]"
+                  />
+                  Publicado e ativo para acesso via link / QR Code
+                </label>
+              </div>
+
               <button
                 type="submit"
                 disabled={generating || !targetId}
@@ -967,6 +1062,7 @@ export const ScopedAppGeneratorModal: React.FC<ScopedAppGeneratorModalProps> = (
                       </div>
                       <div className="min-w-0 flex-1">
                         <span className="text-[10px] font-mono uppercase text-[#F28C28] block">
+                          {activePackage.publicationCode ? `${activePackage.publicationCode} · ` : ''}
                           {activePackage.scopeType === 'equipment'
                             ? 'App de Equipamento'
                             : 'App de Categoria Técnica'}

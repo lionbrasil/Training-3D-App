@@ -5,6 +5,8 @@ import {
   AppModuleSectionId,
   EquipmentModel,
   EquipmentSpecFieldKey,
+  IsolatedAppBundle,
+  PublicVisitorAppSummary,
   ScopedAppPackage,
   ScopedAppType,
   ScopedEquipmentDataSelection,
@@ -14,6 +16,10 @@ import {
 } from '../types/mining';
 import { generateQrCodeDataUrl } from './qrService';
 import { parseJsonResponseSafe } from '../utils/security';
+import {
+  buildAuthHeaders,
+  setAppScopeToken,
+} from './authService';
 
 const STORAGE_KEY = 'lion_mining_scoped_apps';
 const ACCESS_LOGS_KEY = 'lion_mining_app_access_logs';
@@ -135,20 +141,41 @@ export function decodeScopedEquipmentData(
   };
 }
 
+export function generatePublicationCode(label: string, sequence = 1): string {
+  const token = (label || 'ITEM')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '')
+    .slice(0, 12) || 'ITEM';
+  return `APP_${token}_${String(Math.max(1, sequence)).padStart(3, '0')}`;
+}
+
 export function normalizeScopedApp(pkg: Partial<ScopedAppPackage> & { id: string }): ScopedAppPackage {
   const shortName = (pkg.shortName || pkg.targetLabel || 'Lion App').slice(0, 12);
   const slug = pkg.slug || slugifyAppName(pkg.shortName || pkg.targetLabel || pkg.id);
-  const shareUrl = pkg.shareUrl?.includes('/apps/')
-    ? pkg.shareUrl
-    : buildAppExclusiveUrl(slug);
+  const shareUrl = buildAppExclusiveUrl(slug);
+  const targetLabel = pkg.targetLabel || pkg.appName || 'Aplicativo Técnico';
+  const publicationCode =
+    pkg.publicationCode && /^APP_[A-Z0-9_-]{2,40}$/i.test(pkg.publicationCode)
+      ? pkg.publicationCode.toUpperCase()
+      : generatePublicationCode(shortName || targetLabel, 1);
+
+  const normalizedAccessMode: AppAccessMode =
+    (pkg.accessMode as string) === 'restricted'
+      ? 'public'
+      : pkg.accessMode || 'public';
 
   return {
     id: pkg.id,
+    publicationCode,
     slug,
     scopeType: pkg.scopeType || 'equipment',
     targetId: pkg.targetId || '',
-    targetLabel: pkg.targetLabel || pkg.appName || 'Aplicativo Técnico',
-    appName: pkg.appName || pkg.targetLabel || 'Aplicativo Técnico',
+    targetLabel,
+    ownerId: pkg.ownerId,
+    ownerRole: pkg.ownerRole,
+    appName: pkg.appName || targetLabel,
     shortName,
     subtitle: pkg.subtitle || 'Technical Training Application',
     description: pkg.description || '',
@@ -158,6 +185,9 @@ export function normalizeScopedApp(pkg: Partial<ScopedAppPackage> & { id: string
     bannerImageUrl: pkg.bannerImageUrl,
     selectedContentIds: pkg.selectedContentIds,
     selectedEquipmentData: pkg.selectedEquipmentData,
+    allowedComponentIds: pkg.allowedComponentIds,
+    allowedAttachmentIds: pkg.allowedAttachmentIds,
+    allowedUserIds: pkg.allowedUserIds,
     enabledSections:
       pkg.enabledSections && pkg.enabledSections.length > 0
         ? pkg.enabledSections
@@ -165,12 +195,11 @@ export function normalizeScopedApp(pkg: Partial<ScopedAppPackage> & { id: string
     externalLinks: Array.isArray(pkg.externalLinks) ? pkg.externalLinks : [],
     version: typeof pkg.version === 'number' && pkg.version > 0 ? pkg.version : 1,
     published: typeof pkg.published === 'boolean' ? pkg.published : true,
-    accessMode: pkg.accessMode || 'public',
+    accessMode: normalizedAccessMode,
     allowedRoles:
       Array.isArray(pkg.allowedRoles) && pkg.allowedRoles.length > 0
         ? pkg.allowedRoles
-        : ['admin', 'instructor', 'student', 'visitor'],
-    hasAccessPin: Boolean(pkg.hasAccessPin),
+        : ['admin', 'instructor', 'user', 'student', 'visitor'],
     expiresAt: pkg.expiresAt,
     accessCount: typeof pkg.accessCount === 'number' ? pkg.accessCount : 0,
     lastAccessedAt: pkg.lastAccessedAt,
@@ -364,10 +393,9 @@ export function autoDiscoverAppResources(params: {
     }
   }
 
-  const selectedSet =
-    pkg.selectedContentIds && pkg.selectedContentIds.length > 0
-      ? new Set(pkg.selectedContentIds)
-      : null;
+  const selectedSet = Array.isArray(pkg.selectedContentIds)
+    ? new Set(pkg.selectedContentIds)
+    : null;
 
   const scopedContents = selectedSet
     ? allTargetContents.filter((c) => selectedSet.has(c.id))
@@ -430,10 +458,12 @@ export function autoDiscoverAppResources(params: {
 
 export async function createScopedAppPackage(input: {
   existingId?: string;
+  publicationCode?: string;
   slug?: string;
   scopeType: ScopedAppType;
   targetId: string;
   targetLabel: string;
+  ownerId?: string;
   appName: string;
   shortName: string;
   subtitle?: string;
@@ -444,14 +474,15 @@ export async function createScopedAppPackage(input: {
   bannerImageUrl?: string;
   selectedContentIds?: string[];
   selectedEquipmentData?: ScopedEquipmentDataSelection;
+  allowedComponentIds?: string[];
+  allowedAttachmentIds?: string[];
+  allowedUserIds?: string[];
   enabledSections?: AppModuleSectionId[];
   externalLinks?: AppExternalLinkItem[];
   version?: number;
   published?: boolean;
   accessMode?: AppAccessMode;
   allowedRoles?: Array<UserRole | 'visitor'>;
-  hasAccessPin?: boolean;
-  accessPinInput?: string;
   expiresAt?: string;
   accessCount?: number;
   lastAccessedAt?: string;
@@ -466,16 +497,22 @@ export async function createScopedAppPackage(input: {
   const cleanEqData =
     input.scopeType === 'equipment' ? input.selectedEquipmentData : undefined;
   const shareUrl = buildAppExclusiveUrl(cleanSlug);
+  const publicationCode =
+    input.publicationCode && /^APP_[A-Z0-9_-]{2,40}$/i.test(input.publicationCode)
+      ? input.publicationCode.toUpperCase()
+      : generatePublicationCode(cleanShortName || input.targetLabel, 1);
 
   const qrCodeImage = await generateQrCodeDataUrl(shareUrl);
   const now = new Date().toISOString();
 
   return {
     id: input.existingId || `app-${input.scopeType}-${Date.now()}`,
+    publicationCode,
     slug: cleanSlug,
     scopeType: input.scopeType,
     targetId: input.targetId,
     targetLabel: input.targetLabel,
+    ownerId: input.ownerId,
     appName: cleanAppName,
     shortName: cleanShortName,
     subtitle: input.subtitle?.trim() || 'Technical Training Application',
@@ -486,6 +523,9 @@ export async function createScopedAppPackage(input: {
     bannerImageUrl: input.bannerImageUrl || input.iconUrl,
     selectedContentIds: cleanIds,
     selectedEquipmentData: cleanEqData,
+    allowedComponentIds: input.allowedComponentIds,
+    allowedAttachmentIds: input.allowedAttachmentIds,
+    allowedUserIds: input.allowedUserIds,
     enabledSections:
       input.enabledSections && input.enabledSections.length > 0
         ? input.enabledSections
@@ -497,9 +537,7 @@ export async function createScopedAppPackage(input: {
     allowedRoles:
       input.allowedRoles && input.allowedRoles.length > 0
         ? input.allowedRoles
-        : ['admin', 'instructor', 'student', 'visitor'],
-    hasAccessPin: Boolean(input.hasAccessPin || input.accessPinInput?.trim()),
-    accessPinInput: input.accessPinInput?.trim() || undefined,
+        : ['admin', 'instructor', 'user', 'student', 'visitor'],
     expiresAt: input.expiresAt || undefined,
     accessCount: typeof input.accessCount === 'number' ? input.accessCount : 0,
     lastAccessedAt: input.lastAccessedAt,
@@ -590,26 +628,70 @@ export function markEx1200PrototypeDismissed(appId: string, slug?: string): void
   }
 }
 
-export async function persistAppToServer(pkg: ScopedAppPackage): Promise<ScopedAppPackage | null> {
-  try {
-    const res = await fetch('/api/apps', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(pkg),
-    });
-    if (!res.ok) return null;
-    const data = await parseJsonResponseSafe<{ app?: ScopedAppPackage }>(res);
-    return data.app ? normalizeScopedApp(data.app) : null;
-  } catch {
-    return null;
+export async function persistAppToServer(pkg: ScopedAppPackage): Promise<ScopedAppPackage> {
+  const res = await fetch('/api/apps', {
+    method: 'POST',
+    credentials: 'include',
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(pkg),
+  });
+  const data = await parseJsonResponseSafe<{ ok?: boolean; app?: ScopedAppPackage; error?: string }>(
+    res,
+    'Erro ao salvar aplicativo no servidor.'
+  );
+  if (!res.ok || !data.app) {
+    throw new Error(data.error || `Falha ao salvar aplicativo no servidor (HTTP ${res.status}).`);
   }
+  return normalizeScopedApp(data.app);
 }
 
 export async function deleteAppFromServer(appId: string): Promise<void> {
+  const res = await fetch(`/api/apps/${encodeURIComponent(appId)}`, {
+    method: 'DELETE',
+    credentials: 'include',
+    headers: buildAuthHeaders(),
+  });
+  if (!res.ok) {
+    const data = await parseJsonResponseSafe<{ error?: string }>(
+      res,
+      'Erro ao excluir aplicativo no servidor.'
+    );
+    throw new Error(data.error || `Falha ao excluir aplicativo (HTTP ${res.status}).`);
+  }
+}
+
+export async function fetchPublicVisitorApps(): Promise<{
+  ok: boolean;
+  apps: PublicVisitorAppSummary[];
+  error?: string;
+}> {
   try {
-    await fetch(`/api/apps/${encodeURIComponent(appId)}`, { method: 'DELETE' });
-  } catch {
-    // offline fallback handled locally
+    const res = await fetch('/api/public/apps', {
+      credentials: 'include',
+      headers: buildAuthHeaders(),
+    });
+    const data = await parseJsonResponseSafe<{
+      ok?: boolean;
+      apps?: PublicVisitorAppSummary[];
+      error?: string;
+    }>(res, 'Falha ao carregar aplicativos publicados.');
+    if (!res.ok) {
+      return {
+        ok: false,
+        apps: [],
+        error: data.error || `Erro HTTP ${res.status} ao carregar aplicativos publicados.`,
+      };
+    }
+    return {
+      ok: true,
+      apps: Array.isArray(data.apps) ? data.apps : [],
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      apps: [],
+      error: err instanceof Error ? err.message : 'Sem conexão para listar aplicativos publicados.',
+    };
   }
 }
 
@@ -619,7 +701,10 @@ export async function fetchAppsFromServer(): Promise<{
   deletedIds: string[];
 } | null> {
   try {
-    const res = await fetch('/api/apps');
+    const res = await fetch('/api/apps', {
+      credentials: 'include',
+      headers: buildAuthHeaders(),
+    });
     if (!res.ok) return null;
     const data = await parseJsonResponseSafe<{
       apps?: ScopedAppPackage[];
@@ -633,6 +718,85 @@ export async function fetchAppsFromServer(): Promise<{
     };
   } catch {
     return null;
+  }
+}
+
+export interface IsolatedAppBundleResponse {
+  ok: boolean;
+  bundle?: IsolatedAppBundle;
+  code?: 'APP_NOT_FOUND' | 'APP_REVOKED' | 'APP_EXPIRED' | 'SCOPE_VIOLATION' | 'AUTH_REQUIRED' | 'ACCESS_DENIED' | 'ROLE_DENIED' | 'TARGET_NOT_FOUND';
+  appName?: string;
+  publicationCode?: string;
+  error?: string;
+}
+
+export async function fetchIsolatedAppBundle(
+  slugOrId: string,
+  options: {
+    preview?: boolean;
+    tamperParams?: {
+      equipmentId?: string;
+      equipment?: string;
+      targetId?: string;
+      categoryId?: string;
+      contentId?: string;
+    };
+  } = {}
+): Promise<IsolatedAppBundleResponse> {
+  try {
+    const query = new URLSearchParams();
+    if (options.preview) query.set('preview', '1');
+    if (options.tamperParams) {
+      for (const [k, v] of Object.entries(options.tamperParams)) {
+        if (v && v.trim()) query.set(k, v.trim());
+      }
+    }
+    const headers = buildAuthHeaders();
+    const qs = query.toString();
+    const res = await fetch(
+      `/api/public/apps/${encodeURIComponent(slugOrId)}/bundle${qs ? `?${qs}` : ''}`,
+      { credentials: 'include', headers }
+    );
+    const data = await parseJsonResponseSafe<
+      Partial<IsolatedAppBundle> & {
+        code?: IsolatedAppBundleResponse['code'];
+        appName?: string;
+        publicationCode?: string;
+        error?: string;
+      }
+    >(res, 'Falha ao carregar pacote isolado do aplicativo.');
+
+    if (!res.ok || !data.app) {
+      return {
+        ok: false,
+        code: data.code || (res.status === 401 ? 'AUTH_REQUIRED' : res.status === 404 ? 'APP_NOT_FOUND' : 'ACCESS_DENIED'),
+        appName: data.appName,
+        publicationCode: data.publicationCode,
+        error: data.error || `Acesso não autorizado (HTTP ${res.status}).`,
+      };
+    }
+
+    const normalizedApp = normalizeScopedApp(data.app);
+    if (data.appScopeToken) {
+      setAppScopeToken(normalizedApp.id, data.appScopeToken);
+    }
+
+    return {
+      ok: true,
+      bundle: {
+        app: normalizedApp,
+        equipment: data.equipment ?? null,
+        categories: Array.isArray(data.categories) ? data.categories : [],
+        contents: Array.isArray(data.contents) ? data.contents : [],
+        appScopeToken: data.appScopeToken || '',
+        serverTime: data.serverTime || new Date().toISOString(),
+      },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Sem conexão com o servidor para validar o aplicativo.',
+    };
   }
 }
 
@@ -661,14 +825,14 @@ export async function recordAppAccessOnServer(params: {
     accessedAt: new Date().toISOString(),
   };
 
-  // Always save locally immediately
   const existing = loadAppAccessLogsLocal();
   saveAppAccessLogsLocal([entry, ...existing]);
 
   try {
     const res = await fetch(`/api/apps/${encodeURIComponent(params.appId)}/track`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(entry),
     });
     if (res.ok) {
@@ -679,30 +843,4 @@ export async function recordAppAccessOnServer(params: {
     // ignore offline error
   }
   return entry;
-}
-
-export async function verifyRestrictedAppPin(
-  appId: string,
-  pin: string
-): Promise<{ ok: boolean; error?: string }> {
-  try {
-    const res = await fetch(`/api/apps/${encodeURIComponent(appId)}/verify-access`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pin }),
-    });
-    const data = await parseJsonResponseSafe<{ ok?: boolean; error?: string }>(
-      res,
-      'Falha ao validar código PIN no servidor.'
-    );
-    return { ok: Boolean(res.ok && data.ok), error: data.error };
-  } catch (err) {
-    return {
-      ok: false,
-      error:
-        err instanceof Error && !err.message.includes('Failed to fetch')
-          ? err.message
-          : 'Sem conexão com o servidor para validar o código de acesso restrito.',
-    };
-  }
 }

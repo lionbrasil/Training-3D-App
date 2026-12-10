@@ -1,0 +1,295 @@
+{
+  "entities": {
+    "UserPublicProfile": {
+      "title": "UserPublicProfile",
+      "description": "Public-safe user role and instructor scope flags managed by admins. No PII stored here.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "instructor", "user"]
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "canGenerateApps": {
+          "type": "boolean"
+        },
+        "canManageEquipment": {
+          "type": "boolean"
+        },
+        "canManageTrainings": {
+          "type": "boolean"
+        },
+        "allEquipmentAccess": {
+          "type": "boolean"
+        },
+        "allowedEquipmentIds": {
+          "type": "array"
+        },
+        "allowedAppIds": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "role", "active", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Private PII subcollection isolated strictly to document owner and admins.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "updatedAt"]
+    },
+    "EquipmentSummary": {
+      "title": "EquipmentSummary",
+      "description": "Equipment master record restricted to Central Platform (admin/authorized instructor) or explicitly bound published app.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "manufacturer": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "model": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "hidden": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "manufacturer", "model", "category", "ownerId", "hidden", "createdAt", "updatedAt"]
+    },
+    "TrainingContentSummary": {
+      "title": "TrainingContentSummary",
+      "description": "Technical document/manual/PDF metadata bound to a single equipment or category.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "equipmentId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "categoryId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "accessLevel": {
+          "type": "string",
+          "enum": ["public", "restricted"]
+        },
+        "hidden": {
+          "type": "boolean"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "title", "equipmentId", "categoryId", "accessLevel", "hidden", "ownerId", "createdAt", "updatedAt"]
+    },
+    "ScopedAppPublication": {
+      "title": "ScopedAppPublication",
+      "description": "Independent individual app publication strictly scoped to a single equipment or training.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "publicationCode": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[A-Z0-9_\\-]+$"
+        },
+        "slug": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-z0-9\\-]+$"
+        },
+        "scopeType": {
+          "type": "string",
+          "enum": ["equipment", "category", "content"]
+        },
+        "targetId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "published": {
+          "type": "boolean"
+        },
+        "accessMode": {
+          "type": "string",
+          "enum": ["public", "authenticated", "private", "restricted"]
+        },
+        "allowedContentIds": {
+          "type": "array"
+        },
+        "allowed3DAssetIds": {
+          "type": "array"
+        },
+        "allowedRoles": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "publicationCode",
+        "slug",
+        "scopeType",
+        "targetId",
+        "ownerId",
+        "published",
+        "accessMode",
+        "allowedContentIds",
+        "allowed3DAssetIds",
+        "allowedRoles",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AppAccessAuditLog": {
+      "title": "AppAccessAuditLog",
+      "description": "Access audit log entry linked to a valid published app.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "appId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "actorUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "deviceType": {
+          "type": "string",
+          "enum": ["Android", "iOS", "Desktop"]
+        },
+        "accessedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "appId", "actorUid", "deviceType", "accessedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPublicProfile" },
+      "description": "Public-safe user role document (self-signup forced to role=user; only admins may change roles)."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Private PII document isolated to the profile owner or admins."
+    },
+    "/equipment/{equipmentId}": {
+      "schema": { "$ref": "#/entities/EquipmentSummary" },
+      "description": "Central equipment records accessible only to admins and scoped instructors."
+    },
+    "/contents/{contentId}": {
+      "schema": { "$ref": "#/entities/TrainingContentSummary" },
+      "description": "Central training records accessible to admins and scoped instructors."
+    },
+    "/apps/{appId}": {
+      "schema": { "$ref": "#/entities/ScopedAppPublication" },
+      "description": "Published individual app definitions with strict single-target scoping."
+    },
+    "/appAccessLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AppAccessAuditLog" },
+      "description": "Immutable access telemetry bound to an existing app publication."
+    }
+  }
+}

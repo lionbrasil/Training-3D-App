@@ -115,12 +115,21 @@ export interface GitHubHealthResult {
   errorCode?: string;
 }
 
+export interface GitHubLibraryCounts {
+  equipment: number;
+  components: number;
+  trainings: number;
+  documents: number;
+  categories: number;
+}
+
 export interface GitHubSyncSummary {
   synced: boolean;
   skippedReason?: string;
   updatedFiles: string[];
   commitShas: string[];
   lastSyncedAt: string;
+  counts?: GitHubLibraryCounts;
   error?: string;
 }
 

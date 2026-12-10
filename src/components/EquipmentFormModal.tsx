@@ -4,6 +4,7 @@ import { EquipmentModel, Model3DAsset } from '../types/mining';
 import { IMG_CAT_793, IMG_HITACHI_EX1200, IMG_HYDRAULIC_CUTAWAY } from '../constants/defaults';
 import { sanitizeTextInput, validateUploadedFile } from '../utils/security';
 import { saveBinary3DAssetLocal } from '../db/indexedDb';
+import { getAuthBearerToken } from '../services/authService';
 
 interface EquipmentFormModalProps {
   initialEquipment?: EquipmentModel | null;
@@ -90,6 +91,10 @@ export const EquipmentFormModal: React.FC<EquipmentFormModalProps> = ({
         try {
           const xhr = new XMLHttpRequest();
           xhr.open('POST', `/api/assets3d/upload?filename=${encodeURIComponent(file.name)}`, true);
+          const token = getAuthBearerToken();
+          if (token) {
+            xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+          }
           xhr.setRequestHeader('Content-Type', 'application/octet-stream');
           xhr.setRequestHeader('x-asset-id', assetId);
           xhr.setRequestHeader('x-file-name', encodeURIComponent(file.name));

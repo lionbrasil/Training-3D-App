@@ -167,21 +167,31 @@ export const QrCodeGeneratorStudio: React.FC<QrCodeGeneratorStudioProps> = ({
     label: string;
     subtitle: string;
     isRestricted: boolean;
+    isRevoked?: boolean;
   }>(() => {
     if (targetKind === 'app' && activeApp) {
       return {
-        url: activeApp.shareUrl || `${origin}/apps/${activeApp.slug}`,
+        url: `${origin}/apps/${encodeURIComponent(activeApp.slug)}`,
         label: activeApp.appName,
-        subtitle: `Aplicativo Individual · v${activeApp.version}`,
-        isRestricted: activeApp.accessMode !== 'public' || Boolean(activeApp.hasAccessPin),
+        subtitle: `${activeApp.publicationCode ? `${activeApp.publicationCode} · ` : ''}Aplicativo Individual · v${activeApp.version}`,
+        isRestricted: activeApp.accessMode !== 'public',
+        isRevoked: !activeApp.published,
       };
     }
     if (targetKind === 'equipment' && activeEquipment) {
+      const linkedApp = apps.find(
+        (a) => a.scopeType === 'equipment' && a.targetId === activeEquipment.id && a.published
+      );
       return {
-        url: `${origin}/?equipment=${encodeURIComponent(activeEquipment.id)}`,
+        url: linkedApp
+          ? `${origin}/apps/${encodeURIComponent(linkedApp.slug)}`
+          : `${origin}/?equipment=${encodeURIComponent(activeEquipment.id)}`,
         label: `${activeEquipment.manufacturer} ${activeEquipment.model}`,
-        subtitle: `Equipamento · ${activeEquipment.category}`,
-        isRestricted: false,
+        subtitle: linkedApp
+          ? `App Exclusivo ${linkedApp.publicationCode || linkedApp.slug} · ${activeEquipment.category}`
+          : `Equipamento Central (Requer Admin) · ${activeEquipment.category}`,
+        isRestricted: !linkedApp || linkedApp.accessMode !== 'public',
+        isRevoked: false,
       };
     }
     if (targetKind === 'component' && activeEquipment) {
@@ -197,9 +207,10 @@ export const QrCodeGeneratorStudio: React.FC<QrCodeGeneratorStudioProps> = ({
         url,
         label: comp?.name || `${activeEquipment.model} — Componente 3D`,
         subtitle: comp?.technicalCode
-          ? `${activeEquipment.manufacturer} ${activeEquipment.model} · Código ${comp.technicalCode}`
-          : `${activeEquipment.manufacturer} ${activeEquipment.model} · Inspeção 3D`,
-        isRestricted: false,
+          ? `${activeEquipment.manufacturer} ${activeEquipment.model} · Código ${comp.technicalCode} (Acesso Admin/Instrutor)`
+          : `${activeEquipment.manufacturer} ${activeEquipment.model} · Inspeção 3D (Acesso Admin/Instrutor)`,
+        isRestricted: true,
+        isRevoked: false,
       };
     }
     if (targetKind === 'content' && activeContent) {
@@ -219,6 +230,7 @@ export const QrCodeGeneratorStudio: React.FC<QrCodeGeneratorStudioProps> = ({
   }, [
     targetKind,
     activeApp,
+    apps,
     activeEquipment,
     availableComponents,
     selectedComponentId,
@@ -551,11 +563,20 @@ export const QrCodeGeneratorStudio: React.FC<QrCodeGeneratorStudioProps> = ({
               </p>
             )}
 
-            {computedDestination.isRestricted && (
+            {computedDestination.isRevoked && (
+              <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-800/60 text-xs text-red-800 dark:text-red-300 flex items-start gap-2">
+                <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>
+                  Aplicativo revogado ou desativado! Enquanto permanecer desativado, este QR Code retorna acesso bloqueado no servidor.
+                </span>
+              </div>
+            )}
+
+            {computedDestination.isRestricted && !computedDestination.isRevoked && (
               <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 text-xs text-amber-800 dark:text-amber-300 flex items-start gap-2">
                 <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>
-                  Este destino possui controle de acesso ou PIN. O QR Code direciona para o aplicativo, mas nunca ignora a validação de segurança.
+                  Este destino possui controle de acesso, login obrigatório ou PIN. O QR Code direciona para o endereço exclusivo, mas nunca ignora a validação no servidor.
                 </span>
               </div>
             )}

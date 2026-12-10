@@ -35,6 +35,7 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
   const [decodedResult, setDecodedResult] = useState<string | null>(null);
   const [matchedContent, setMatchedContent] = useState<TrainingContent | null>(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const [cameraAttempt, setCameraAttempt] = useState(0);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -123,7 +124,7 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
       cancelled = true;
       stopCamera();
     };
-  }, [tab, contents, onNotify]);
+  }, [tab, cameraAttempt, contents, onNotify]);
 
   const handleImageFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -152,9 +153,12 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/65 flex items-end sm:items-center justify-center p-0 sm:p-4 overflow-y-auto">
-      <div className="bg-white dark:bg-[#131E2E] w-full max-w-lg rounded-t-3xl sm:rounded-2xl border border-slate-200 dark:border-[#2A394E] shadow-2xl overflow-hidden my-0 sm:my-auto max-h-[94vh] flex flex-col overflow-y-auto">
-        <div className="bg-[#101B2D] dark:bg-[#0E1726] text-white px-5 py-4 flex items-center justify-between border-b border-transparent dark:border-[#2A394E]">
+    <div className="fixed inset-0 z-50 bg-black/65 flex items-end sm:items-center justify-center p-0 sm:p-4 overflow-y-auto overscroll-contain">
+      <div
+        className="bg-white dark:bg-[#131E2E] w-full max-w-lg rounded-t-3xl sm:rounded-2xl border border-slate-200 dark:border-[#2A394E] shadow-2xl overflow-hidden my-0 sm:my-auto max-h-[92dvh] flex flex-col overflow-y-auto"
+        style={{ paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))' }}
+      >
+        <div className="bg-[#101B2D] dark:bg-[#0E1726] text-white px-5 py-3.5 flex items-center justify-between border-b border-transparent dark:border-[#2A394E]">
           <div className="flex items-center gap-2">
             <QrCode className="w-5 h-5 text-[#F28C28]" />
             <h2 className="font-display text-base font-bold">Sistema de QR Code</h2>
@@ -166,31 +170,31 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
               onClose();
             }}
             aria-label="Fechar"
-            className="p-1.5 rounded-lg hover:bg-white/10 cursor-pointer"
+            className="min-h-[48px] min-w-[48px] flex items-center justify-center rounded-lg hover:bg-white/10 cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Mode Tabs */}
-        <div className="flex border-b border-slate-200 dark:border-[#2A394E] bg-slate-50 dark:bg-[#1B2738] px-4 pt-2 gap-2">
+        {/* Mode Tabs (min 48px touch height) */}
+        <div className="grid grid-flow-col auto-cols-fr border-b border-slate-200 dark:border-[#2A394E] bg-slate-50 dark:bg-[#1B2738] px-3 pt-2 gap-1.5">
           {initialContent && (
             <button
               type="button"
               onClick={() => setTab('view')}
-              className={`px-3 py-2 text-xs font-semibold rounded-t-lg border-b-2 transition-colors cursor-pointer ${
+              className={`min-h-[48px] px-2.5 py-2 text-xs font-semibold rounded-t-lg border-b-2 transition-colors cursor-pointer ${
                 tab === 'view'
                   ? 'border-[#F28C28] text-[#101B2D] dark:text-[#E9EDF2] bg-white dark:bg-[#131E2E]'
                   : 'border-transparent text-slate-500 dark:text-[#9FB0C7] hover:text-[#101B2D] dark:hover:text-[#E9EDF2]'
               }`}
             >
-              QR do Treinamento
+              QR do Treino
             </button>
           )}
           <button
             type="button"
             onClick={() => setTab('camera')}
-            className={`px-3 py-2 text-xs font-semibold rounded-t-lg border-b-2 transition-colors cursor-pointer ${
+            className={`min-h-[48px] px-2.5 py-2 text-xs font-semibold rounded-t-lg border-b-2 transition-colors cursor-pointer ${
               tab === 'camera'
                 ? 'border-[#F28C28] text-[#101B2D] dark:text-[#E9EDF2] bg-white dark:bg-[#131E2E]'
                 : 'border-transparent text-slate-500 dark:text-[#9FB0C7] hover:text-[#101B2D] dark:hover:text-[#E9EDF2]'
@@ -201,7 +205,7 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
           <button
             type="button"
             onClick={() => setTab('image')}
-            className={`px-3 py-2 text-xs font-semibold rounded-t-lg border-b-2 transition-colors cursor-pointer ${
+            className={`min-h-[48px] px-2.5 py-2 text-xs font-semibold rounded-t-lg border-b-2 transition-colors cursor-pointer ${
               tab === 'image'
                 ? 'border-[#F28C28] text-[#101B2D] dark:text-[#E9EDF2] bg-white dark:bg-[#131E2E]'
                 : 'border-transparent text-slate-500 dark:text-[#9FB0C7] hover:text-[#101B2D] dark:hover:text-[#E9EDF2]'
@@ -238,7 +242,7 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
                   <a
                     href={generatedQr}
                     download={`qr-${initialContent.equipmentModel.toLowerCase().replace(/[^a-z0-9_-]+/g, '-')}.png`}
-                    className="px-4 py-2 rounded-lg bg-[#101B2D] dark:bg-[#202A36] text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#202A36] dark:hover:bg-[#2A394E] border border-transparent dark:border-[#2A394E]"
+                    className="min-h-[48px] px-4 py-2 rounded-lg bg-[#101B2D] dark:bg-[#202A36] text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#202A36] dark:hover:bg-[#2A394E] border border-transparent dark:border-[#2A394E]"
                   >
                     <Download className="w-4 h-4 text-[#F28C28]" />
                     Baixar QR PNG
@@ -247,7 +251,7 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
                 <button
                   type="button"
                   onClick={handleRegenerateForContent}
-                  className="px-4 py-2 rounded-lg border border-slate-300 dark:border-[#2A394E] bg-white dark:bg-[#1B2738] text-xs font-semibold text-[#101B2D] dark:text-[#E9EDF2] hover:border-[#F28C28] inline-flex items-center gap-1.5 cursor-pointer"
+                  className="min-h-[48px] px-4 py-2 rounded-lg border border-slate-300 dark:border-[#2A394E] bg-white dark:bg-[#1B2738] text-xs font-semibold text-[#101B2D] dark:text-[#E9EDF2] hover:border-[#F28C28] inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
                   Gerar Novo QR
@@ -260,15 +264,41 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
             <div className="space-y-3">
               <div className="relative rounded-xl overflow-hidden bg-[#101B2D] aspect-video flex items-center justify-center">
                 {cameraError ? (
-                  <div className="p-6 text-center text-xs text-slate-300">{cameraError}</div>
+                  <div className="p-5 text-center space-y-3">
+                    <p className="text-xs text-slate-200">{cameraError}</p>
+                    <button
+                      type="button"
+                      onClick={() => setCameraAttempt((n) => n + 1)}
+                      className="min-h-[48px] px-4 rounded-xl bg-[#F28C28] text-[#101B2D] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <RefreshCw className="w-4 h-4" />
+                      Reiniciar Câmera
+                    </button>
+                  </div>
                 ) : (
                   <video ref={videoRef} playsInline muted className="w-full h-full object-cover" />
                 )}
               </div>
-              <p className="text-xs text-slate-500 dark:text-[#9FB0C7] flex items-center gap-1.5">
-                <Camera className="w-4 h-4 text-[#F28C28]" />
-                Aponte a câmera para o QR Code impresso no equipamento ou manual.
-              </p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs text-slate-500 dark:text-[#9FB0C7] flex items-center gap-1.5 flex-1">
+                  <Camera className="w-4 h-4 text-[#F28C28] shrink-0" />
+                  Aponte a câmera para o QR Code impresso no equipamento.
+                </p>
+                {!cameraError && decodedResult && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDecodedResult(null);
+                      setMatchedContent(null);
+                      setCameraAttempt((n) => n + 1);
+                    }}
+                    className="min-h-[48px] px-3 rounded-xl bg-[#101B2D] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5 text-[#F28C28]" />
+                    Ler Novamente
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -310,7 +340,7 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
                     stopCamera();
                     onOpenContent(matchedContent);
                   }}
-                  className="w-full py-2.5 px-4 rounded-lg bg-[#101B2D] dark:bg-[#202A36] text-white text-xs font-bold hover:bg-[#202A36] dark:hover:bg-[#2A394E] inline-flex items-center justify-center gap-2 cursor-pointer"
+                  className="w-full min-h-[48px] py-2.5 px-4 rounded-lg bg-[#101B2D] dark:bg-[#202A36] text-white text-xs font-bold hover:bg-[#202A36] dark:hover:bg-[#2A394E] inline-flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <ExternalLink className="w-4 h-4 text-[#F28C28]" />
                   Abrir Treinamento: {matchedContent.equipmentModel} — {matchedContent.title}
@@ -325,7 +355,7 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
                       href={urlCheck.normalized}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="w-full py-2.5 px-4 rounded-lg bg-[#F28C28] text-[#101B2D] text-xs font-bold inline-flex items-center justify-center gap-2"
+                      className="w-full min-h-[48px] py-2.5 px-4 rounded-lg bg-[#F28C28] text-[#101B2D] text-xs font-bold inline-flex items-center justify-center gap-2"
                     >
                       <ExternalLink className="w-4 h-4" />
                       Abrir Endereço Externo Lido

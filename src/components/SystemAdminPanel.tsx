@@ -33,6 +33,8 @@ import {
   AuditLogEntry,
   DeviceDisplayMode,
   EquipmentModel,
+  InstructorPermissions,
+  ManagedUserRecord,
   ScopedAppPackage,
   ScopedAppType,
   SyncQueueItem,
@@ -43,14 +45,20 @@ import {
   UserSession,
 } from '../types/mining';
 import { getRolePermissions, sanitizeTextInput, validateUploadedFile } from '../utils/security';
+import {
+  createManagedUser,
+  deleteManagedUser,
+  fetchManagedUsers,
+  updateManagedUser,
+} from '../services/authService';
 import { GitHubPersistencePanel } from './GitHubPersistencePanel';
 import { RestoredStoreData } from '../services/githubService';
 
-type AdminSubTab = 'geral' | 'personalizar' | 'equipamentos' | 'conteudos' | 'auditoria';
+type AdminSubTab = 'geral' | 'usuarios' | 'personalizar' | 'equipamentos' | 'conteudos' | 'auditoria';
 
 interface SystemAdminPanelProps {
   session: UserSession;
-  onChangeRole: (role: UserRole, name: string) => void;
+  onLogout: () => Promise<void>;
   themePreference: ThemePreference;
   resolvedTheme: 'light' | 'dark';
   onChangeTheme: (theme: ThemePreference) => void;
@@ -104,7 +112,7 @@ const ACCENT_PRESETS = [
 
 export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
   session,
-  onChangeRole,
+  onLogout,
   themePreference,
   resolvedTheme,
   onChangeTheme,
@@ -144,9 +152,82 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
   onApplyRestoredStore,
   onNotify,
 }) => {
-  const perms = getRolePermissions(session.role);
+  const perms = getRolePermissions(session.role, session.instructorPermissions);
   const [subTab, setSubTab] = useState<AdminSubTab>('geral');
-  const [userNameInput, setUserNameInput] = useState(session.name);
+
+  // Admin-only Users & Permissions State
+  const [managedUsers, setManagedUsers] = useState<ManagedUserRecord[]>([]);
+  const [loadingUsers, setLoadingUsers] = useState(false);
+  const [newUserName, setNewUserName] = useState('');
+  const [newUserEmail, setNewUserEmail] = useState('');
+  const [newUserRole, setNewUserRole] = useState<'admin' | 'instructor' | 'user'>('user');
+  const [creatingUser, setCreatingUser] = useState(false);
+  const [editingUserId, setEditingUserId] = useState<string | null>(null);
+
+  const loadUsersList = async () => {
+    if (!perms.canManageUsers) return;
+    setLoadingUsers(true);
+    try {
+      const list = await fetchManagedUsers();
+      setManagedUsers(list);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Falha ao carregar usuários.', 'error');
+    } finally {
+      setLoadingUsers(false);
+    }
+  };
+
+  useEffect(() => {
+    if (subTab === 'usuarios' && perms.canManageUsers) {
+      loadUsersList();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [subTab, perms.canManageUsers]);
+
+  const handleCreateUserSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!perms.canManageUsers) return;
+    setCreatingUser(true);
+    try {
+      const created = await createManagedUser({
+        name: newUserName.trim(),
+        email: newUserEmail.trim(),
+        role: newUserRole,
+      });
+      setManagedUsers((prev) => [created, ...prev]);
+      setNewUserName('');
+      setNewUserEmail('');
+      onNotify(`Usuário "${created.name}" (${created.role.toUpperCase()}) pré-autorizado!`, 'success');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Erro ao cadastrar usuário.', 'error');
+    } finally {
+      setCreatingUser(false);
+    }
+  };
+
+  const handlePatchUser = async (
+    userId: string,
+    patch: Parameters<typeof updateManagedUser>[1],
+    successMsg?: string
+  ) => {
+    try {
+      const updated = await updateManagedUser(userId, patch);
+      setManagedUsers((prev) => prev.map((u) => (u.id === userId ? updated : u)));
+      if (successMsg) onNotify(successMsg, 'success');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Erro ao atualizar permissões.', 'error');
+    }
+  };
+
+  const handleDeleteUserRecord = async (user: ManagedUserRecord) => {
+    try {
+      await deleteManagedUser(user.id);
+      setManagedUsers((prev) => prev.filter((u) => u.id !== user.id));
+      onNotify(`Usuário "${user.name}" removido.`, 'info');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Erro ao excluir usuário.', 'error');
+    }
+  };
 
   // App Customization draft
   const [draftConfig, setDraftConfig] = useState<AppCustomization>(appConfig);
@@ -291,16 +372,8 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
         Acesso Exclusivo do Administrador
       </h3>
       <p className="text-xs text-slate-600 dark:text-[#9FB0C7] max-w-md mx-auto">
-        {featureLabel} exige perfil <strong>Administrador</strong> com acesso total para proteger as configurações e imagens do aplicativo.
+        {featureLabel} exige login autenticado com perfil <strong>Administrador</strong> no servidor. Instrutores não podem elevar o próprio nível de acesso.
       </p>
-      <button
-        type="button"
-        onClick={() => onChangeRole('admin', userNameInput || 'Administrador')}
-        className="min-h-[44px] px-5 py-2.5 rounded-lg bg-[#F28C28] hover:bg-[#e07d1d] text-[#101B2D] text-xs font-bold inline-flex items-center gap-2 cursor-pointer"
-      >
-        <Shield className="w-4 h-4" />
-        Ativar Modo Administrador
-      </button>
     </div>
   );
 
@@ -311,6 +384,9 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
         <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
           {[
             { id: 'geral', label: 'Geral e Tela', icon: Smartphone },
+            ...(perms.canManageUsers
+              ? [{ id: 'usuarios', label: 'Usuários e Permissões', icon: Users }]
+              : []),
             { id: 'personalizar', label: 'Personalizar App', icon: Palette },
             { id: 'equipamentos', label: `Equipamentos (${equipmentList.length})`, icon: Truck },
             { id: 'conteudos', label: `Conteúdos e Imagens (${contents.length})`, icon: Layers },
@@ -462,84 +538,82 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
             </div>
           </section>
 
-          {/* Role & Access Control */}
+          {/* Authenticated Session & Integrations */}
           <section className="bg-white dark:bg-[#131E2E] rounded-2xl border border-slate-200 dark:border-[#2A394E] p-5 sm:p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div className="flex items-center gap-2.5">
                 <Users className="w-5 h-5 text-[#F28C28]" />
                 <div>
                   <h2 className="font-display text-base sm:text-lg font-bold text-[#101B2D] dark:text-[#E9EDF2]">
-                    Perfis de Acesso e Permissões (RBAC)
+                    Sessão Autenticada e Controle de Acesso (RBAC)
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-[#9FB0C7]">
-                    O perfil Administrador libera edição total do app, imagens, frota e personalização.
+                    Os perfis são validados exclusivamente no servidor. Apenas Administradores alteram permissões.
                   </p>
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={onOpenDriveModal}
-                className="min-h-[44px] px-4 py-2 rounded-lg bg-[#101B2D] dark:bg-[#202A36] hover:bg-[#202A36] dark:hover:bg-[#2A394E] text-white text-xs font-semibold inline-flex items-center gap-2 border border-transparent dark:border-[#2A394E] cursor-pointer"
-              >
-                <Cloud className="w-4 h-4 text-[#F28C28]" />
-                Conectar Google Drive
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onOpenDriveModal}
+                  className="min-h-[44px] px-4 py-2 rounded-lg bg-[#101B2D] dark:bg-[#202A36] hover:bg-[#202A36] dark:hover:bg-[#2A394E] text-white text-xs font-semibold inline-flex items-center gap-2 border border-transparent dark:border-[#2A394E] cursor-pointer"
+                >
+                  <Cloud className="w-4 h-4 text-[#F28C28]" />
+                  Conectar Google Drive
+                </button>
+                <button
+                  type="button"
+                  onClick={onLogout}
+                  className="min-h-[44px] px-4 py-2 rounded-lg border border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 text-xs font-bold cursor-pointer"
+                >
+                  Encerrar Sessão
+                </button>
+              </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              {[
-                {
-                  role: 'admin' as UserRole,
-                  title: 'Administrador (Acesso Total)',
-                  desc: 'Altera imagens, edita todo conteúdo, oculta/exclui equipamentos e personaliza o app.',
-                },
-                {
-                  role: 'instructor' as UserRole,
-                  title: 'Instrutor',
-                  desc: 'Cadastra conteúdos, anexa PDFs/imagens, edita fichas e gera catálogos PDF.',
-                },
-                {
-                  role: 'student' as UserRole,
-                  title: 'Aluno / Operador',
-                  desc: 'Consulta conteúdos liberados no celular, visualiza modelos 3D e baixa para offline.',
-                },
-              ].map((item) => {
-                const active = session.role === item.role;
-                return (
-                  <button
-                    key={item.role}
-                    type="button"
-                    onClick={() => onChangeRole(item.role, userNameInput || item.title)}
-                    className={`min-h-[44px] p-4 rounded-xl border text-left transition-all cursor-pointer ${
-                      active
-                        ? 'bg-[#101B2D] dark:bg-[#1B2738] text-white border-[#101B2D] dark:border-[#F28C28]'
-                        : 'bg-slate-50 dark:bg-[#182436] text-[#101B2D] dark:text-[#E9EDF2] border-slate-200 dark:border-[#2A394E] hover:border-[#F28C28]'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="font-display font-bold text-sm">{item.title}</span>
-                      {active && <CheckCircle2 className="w-4 h-4 text-[#F28C28]" />}
-                    </div>
-                    <p className={`text-xs mt-1.5 leading-relaxed ${active ? 'text-slate-300' : 'text-slate-600 dark:text-[#9FB0C7]'}`}>
-                      {item.desc}
-                    </p>
-                  </button>
-                );
-              })}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#1B2738] border border-slate-200 dark:border-[#2A394E]">
+                <span className="text-slate-500 dark:text-[#9FB0C7] block">Operador Conectado</span>
+                <span className="font-bold text-sm text-[#101B2D] dark:text-[#E9EDF2] block mt-0.5 truncate">
+                  {session.name}
+                </span>
+                <span className="font-mono text-[11px] text-slate-500 truncate block">
+                  {session.email || 'Sessão autenticada'}
+                </span>
+              </div>
+              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#1B2738] border border-slate-200 dark:border-[#2A394E]">
+                <span className="text-slate-500 dark:text-[#9FB0C7] block">Perfil Ativo (Servidor)</span>
+                <span className="font-mono font-bold text-sm text-[#F28C28] block mt-0.5 uppercase">
+                  {session.role === 'admin'
+                    ? 'ADMINISTRADOR'
+                    : session.role === 'instructor'
+                    ? 'INSTRUTOR'
+                    : 'USUÁRIO'}
+                </span>
+              </div>
+              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#1B2738] border border-slate-200 dark:border-[#2A394E]">
+                <span className="text-slate-500 dark:text-[#9FB0C7] block">Escopo de Equipamentos</span>
+                <span className="font-semibold text-[#101B2D] dark:text-[#E9EDF2] block mt-0.5">
+                  {session.role === 'admin' || session.instructorPermissions?.allEquipmentAccess
+                    ? 'Acesso a toda a frota autorizada'
+                    : `${session.instructorPermissions?.allowedEquipmentIds?.length || 0} equipamento(s) específico(s)`}
+                </span>
+              </div>
             </div>
 
-            <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3 pt-2">
-              <label className="text-xs font-semibold text-[#101B2D] dark:text-[#E9EDF2]">
-                Identificação do Operador / Instrutor:
-              </label>
-              <input
-                value={userNameInput}
-                onChange={(e) => setUserNameInput(e.target.value)}
-                onBlur={() => onChangeRole(session.role, userNameInput)}
-                className="px-3 py-2 rounded-lg border border-slate-300 dark:border-[#2A394E] bg-white dark:bg-[#1B2738] text-base sm:text-xs text-[#101B2D] dark:text-[#E9EDF2] w-full sm:w-64 focus:border-[#F28C28] focus:outline-none"
-              />
-            </div>
+            {perms.canManageUsers && (
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={() => setSubTab('usuarios')}
+                  className="min-h-[40px] px-4 py-2 rounded-lg bg-[#F28C28] text-[#101B2D] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Users className="w-4 h-4" />
+                  Gerenciar Usuários, Instrutores e Permissões
+                </button>
+              </div>
+            )}
           </section>
 
           {/* Sync Queue & Offline Engine */}
@@ -669,6 +743,272 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
           )}
         </div>
       )}
+
+      {/* TAB: GESTÃO DE USUÁRIOS E PERMISSÕES (ADMIN ONLY) */}
+      {subTab === 'usuarios' &&
+        (perms.canManageUsers ? (
+          <div className="space-y-6">
+            <section className="bg-white dark:bg-[#131E2E] rounded-2xl border border-slate-200 dark:border-[#2A394E] p-5 sm:p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-base sm:text-lg font-bold text-[#101B2D] dark:text-[#E9EDF2]">
+                    Gestão de Alunos, Permissões e Administradores (Sem Senha)
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-[#9FB0C7]">
+                    Cadastre e-mails Google de Alunos (acesso apenas aos Apps liberados por equipamento) ou Administradores. Não requer senha inicial.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={loadUsersList}
+                  className="min-h-[40px] px-3 py-2 rounded-lg border border-slate-300 dark:border-[#2A394E] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingUsers ? 'animate-spin' : ''}`} />
+                  Atualizar Lista
+                </button>
+              </div>
+
+              <form onSubmit={handleCreateUserSubmit} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-1">
+                <input
+                  type="text"
+                  required
+                  value={newUserName}
+                  onChange={(e) => setNewUserName(e.target.value)}
+                  placeholder="Nome completo"
+                  className="min-h-[42px] px-3 rounded-xl border border-slate-300 dark:border-[#2A394E] bg-slate-50 dark:bg-[#1B2738] text-xs"
+                />
+                <input
+                  type="email"
+                  required
+                  value={newUserEmail}
+                  onChange={(e) => setNewUserEmail(e.target.value)}
+                  placeholder="E-mail Google"
+                  className="min-h-[42px] px-3 rounded-xl border border-slate-300 dark:border-[#2A394E] bg-slate-50 dark:bg-[#1B2738] text-xs"
+                />
+                <select
+                  value={newUserRole}
+                  onChange={(e) => setNewUserRole(e.target.value as 'admin' | 'instructor' | 'user')}
+                  className="min-h-[42px] px-3 rounded-xl border border-slate-300 dark:border-[#2A394E] bg-slate-50 dark:bg-[#1B2738] text-xs font-semibold"
+                >
+                  <option value="user">Aluno / Visitante (Somente Apps)</option>
+                  <option value="admin">Administrador (Plataforma Central)</option>
+                </select>
+                <button
+                  type="submit"
+                  disabled={creatingUser}
+                  className="min-h-[42px] px-4 rounded-xl bg-[#F28C28] hover:bg-[#e07d1d] text-[#101B2D] text-xs font-bold cursor-pointer disabled:opacity-60"
+                >
+                  {creatingUser ? 'Salvando...' : 'Adicionar Acesso'}
+                </button>
+              </form>
+
+              <div className="space-y-3 pt-2">
+                {managedUsers.map((u) => {
+                  const isEditing = editingUserId === u.id;
+                  const iPerms: InstructorPermissions = u.instructorPermissions || {
+                    canViewCentralLibrary: true,
+                    canManageEquipment: true,
+                    canManageTrainings: true,
+                    canGenerateApps: true,
+                    allEquipmentAccess: true,
+                    allowedEquipmentIds: [],
+                  };
+                  return (
+                    <div
+                      key={u.id}
+                      className="p-4 rounded-xl border border-slate-200 dark:border-[#2A394E] bg-slate-50 dark:bg-[#1B2738] space-y-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-sm font-bold text-[#101B2D] dark:text-[#E9EDF2] truncate">
+                            {u.name}{' '}
+                            <span className="font-mono text-[11px] text-[#F28C28] uppercase">
+                              · {u.role}
+                            </span>
+                            {!u.active && (
+                              <span className="ml-2 text-[11px] text-red-500 font-semibold">
+                                (Inativo)
+                              </span>
+                            )}
+                          </p>
+                          <p className="text-xs font-mono text-slate-500 dark:text-[#9FB0C7] truncate">
+                            {u.email}
+                          </p>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <select
+                            value={u.role}
+                            disabled={u.id === session.id}
+                            onChange={(e) =>
+                              handlePatchUser(
+                                u.id,
+                                { role: e.target.value as 'admin' | 'instructor' | 'user' },
+                                `Perfil de ${u.name} atualizado!`
+                              )
+                            }
+                            className="min-h-[36px] px-2.5 rounded-lg border border-slate-300 dark:border-[#2A394E] bg-white dark:bg-[#131E2E] text-xs font-semibold"
+                          >
+                            <option value="admin">Administrador (Plataforma Central)</option>
+                            {u.role === 'instructor' && (
+                              <option value="instructor">Instrutor Legado (Somente Apps)</option>
+                            )}
+                            <option value="user">Aluno / Visitante (Somente Apps)</option>
+                          </select>
+
+                          <button
+                            type="button"
+                            disabled={u.id === session.id}
+                            onClick={() =>
+                              handlePatchUser(
+                                u.id,
+                                { active: !u.active },
+                                u.active ? 'Usuário desativado.' : 'Usuário reativado.'
+                              )
+                            }
+                            className="min-h-[36px] px-2.5 rounded-lg border border-slate-300 dark:border-[#2A394E] bg-white dark:bg-[#131E2E] text-xs font-semibold cursor-pointer disabled:opacity-40"
+                          >
+                            {u.active ? 'Desativar' : 'Ativar'}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => setEditingUserId(isEditing ? null : u.id)}
+                            className="min-h-[36px] px-2.5 rounded-lg bg-[#101B2D] text-white text-xs font-semibold cursor-pointer"
+                          >
+                            {isEditing ? 'Fechar Permissões' : 'Permissões'}
+                          </button>
+
+                          {u.id !== session.id && (
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteUserRecord(u)}
+                              className="min-h-[36px] px-2.5 rounded-lg border border-red-200 dark:border-red-900/60 text-red-600 dark:text-red-300 text-xs font-semibold cursor-pointer"
+                            >
+                              Excluir
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {isEditing && u.role === 'instructor' && (
+                        <div className="pt-3 border-t border-slate-200 dark:border-[#2A394E] space-y-3 text-xs">
+                          <span className="font-bold block text-[#101B2D] dark:text-[#E9EDF2]">
+                            Permissões Específicas do Instrutor:
+                          </span>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                            {(
+                              [
+                                ['canViewCentralLibrary', 'Visualizar Biblioteca Central'],
+                                ['canManageEquipment', 'Editar Equipamentos Autorizados'],
+                                ['canManageTrainings', 'Cadastrar / Editar Treinamentos'],
+                                ['canGenerateApps', 'Gerar Aplicativos Individuais'],
+                                ['allEquipmentAccess', 'Acesso a Todos Equipamentos'],
+                              ] as Array<[keyof InstructorPermissions, string]>
+                            ).map(([permKey, label]) => (
+                              <label key={permKey} className="inline-flex items-center gap-2 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(iPerms[permKey])}
+                                  onChange={(e) =>
+                                    handlePatchUser(u.id, {
+                                      instructorPermissions: {
+                                        ...iPerms,
+                                        [permKey]: e.target.checked,
+                                      },
+                                    })
+                                  }
+                                  className="accent-[#F28C28]"
+                                />
+                                <span>{label}</span>
+                              </label>
+                            ))}
+                          </div>
+
+                          {!iPerms.allEquipmentAccess && (
+                            <div className="space-y-1.5 pt-1">
+                              <span className="font-semibold text-slate-600 dark:text-[#9FB0C7] block">
+                                Equipamentos liberados para este instrutor:
+                              </span>
+                              <div className="flex flex-wrap gap-2">
+                                {equipmentList.map((eq) => {
+                                  const checked = iPerms.allowedEquipmentIds.includes(eq.id);
+                                  return (
+                                    <label
+                                      key={eq.id}
+                                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#131E2E] border border-slate-200 dark:border-[#2A394E] cursor-pointer"
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        onChange={(e) => {
+                                          const nextIds = e.target.checked
+                                            ? [...iPerms.allowedEquipmentIds, eq.id]
+                                            : iPerms.allowedEquipmentIds.filter((id) => id !== eq.id);
+                                          handlePatchUser(u.id, {
+                                            instructorPermissions: {
+                                              ...iPerms,
+                                              allowedEquipmentIds: nextIds,
+                                            },
+                                          });
+                                        }}
+                                        className="accent-[#F28C28]"
+                                      />
+                                      <span>
+                                        {eq.manufacturer} {eq.model}
+                                      </span>
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {isEditing && u.role === 'user' && (
+                        <div className="pt-3 border-t border-slate-200 dark:border-[#2A394E] space-y-2 text-xs">
+                          <span className="font-bold block text-[#101B2D] dark:text-[#E9EDF2]">
+                            Aplicativos Individuais Autorizados (deixe vazio para qualquer app autenticado compatível):
+                          </span>
+                          <div className="flex flex-wrap gap-2">
+                            {scopedApps.map((app) => {
+                              const current = u.allowedAppIds || [];
+                              const checked = current.includes(app.id);
+                              return (
+                                <label
+                                  key={app.id}
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#131E2E] border border-slate-200 dark:border-[#2A394E] cursor-pointer"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={(e) => {
+                                      const nextIds = e.target.checked
+                                        ? [...current, app.id]
+                                        : current.filter((id) => id !== app.id);
+                                      handlePatchUser(u.id, { allowedAppIds: nextIds });
+                                    }}
+                                    className="accent-[#F28C28]"
+                                  />
+                                  <span>
+                                    {app.publicationCode || app.shortName} — {app.appName}
+                                  </span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          </div>
+        ) : (
+          renderAdminLockBanner('Gerenciar usuários, instrutores e permissões da plataforma')
+        ))}
 
       {/* TAB 2: PERSONALIZAR APP (ADMIN) */}
       {subTab === 'personalizar' && (
@@ -1472,12 +1812,14 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
       {/* TAB 5: AUDITORIA, GITHUB E ARQUITETURA */}
       {subTab === 'auditoria' && (
         <div className="space-y-6">
-          <GitHubPersistencePanel
-            actorName={session.name}
-            isOnline={isOnline}
-            onApplyRestoredStore={onApplyRestoredStore}
-            onNotify={onNotify}
-          />
+          {perms.canControlSync && (
+            <GitHubPersistencePanel
+              actorName={session.name}
+              isOnline={isOnline}
+              onApplyRestoredStore={onApplyRestoredStore}
+              onNotify={onNotify}
+            />
+          )}
 
           <section className="bg-white dark:bg-[#131E2E] rounded-2xl border border-slate-200 dark:border-[#2A394E] p-5 sm:p-6 space-y-3">
             <div className="flex items-center gap-2.5">

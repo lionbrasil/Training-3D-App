@@ -1,0 +1,406 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidUpperCode(code) {
+      return code is string && code.size() >= 3 && code.size() <= 64 && code.matches('^[A-Z0-9_\\-]+$');
+    }
+
+    function isValidSlug(slug) {
+      return slug is string && slug.size() >= 1 && slug.size() <= 64 && slug.matches('^[a-z0-9\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function userDocPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function hasUserDoc(uid) {
+      return exists(userDocPath(uid));
+    }
+
+    function getUserDoc(uid) {
+      return get(userDocPath(uid)).data;
+    }
+
+    function isBootstrappedAdminEmail() {
+      return isVerifiedUser() && request.auth.token.email == 'robsonleao007@gmail.com';
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        isBootstrappedAdminEmail() ||
+        (hasUserDoc(request.auth.uid) &&
+          getUserDoc(request.auth.uid).role == 'admin' &&
+          getUserDoc(request.auth.uid).active == true)
+      );
+    }
+
+    function isActiveInstructor() {
+      return isVerifiedUser() &&
+        hasUserDoc(request.auth.uid) &&
+        getUserDoc(request.auth.uid).role == 'instructor' &&
+        getUserDoc(request.auth.uid).active == true;
+    }
+
+    function instructorCanAccessEquipmentId(eqId) {
+      return isActiveInstructor() && (
+        getUserDoc(request.auth.uid).allEquipmentAccess == true ||
+        (getUserDoc(request.auth.uid).allowedEquipmentIds is list &&
+          eqId in getUserDoc(request.auth.uid).allowedEquipmentIds)
+      );
+    }
+
+    function instructorCanGenerateApps() {
+      return isActiveInstructor() && getUserDoc(request.auth.uid).canGenerateApps == true;
+    }
+
+    function isValidBoundedStringList(arr, maxLen) {
+      return arr is list &&
+        arr.size() <= maxLen &&
+        (arr.size() == 0 || (arr[0] is string && arr[0].size() <= 128));
+    }
+
+    function isValidUserPublicProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'active', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'role',
+          'active',
+          'canGenerateApps',
+          'canManageEquipment',
+          'canManageTrainings',
+          'allEquipmentAccess',
+          'allowedEquipmentIds',
+          'allowedAppIds',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.uid is string && data.uid == userId && data.uid.size() <= 128 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        data.role in ['admin', 'instructor', 'user'] &&
+        data.active is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        (!('canGenerateApps' in data) || data.canGenerateApps is bool) &&
+        (!('canManageEquipment' in data) || data.canManageEquipment is bool) &&
+        (!('canManageTrainings' in data) || data.canManageTrainings is bool) &&
+        (!('allEquipmentAccess' in data) || data.allEquipmentAccess is bool) &&
+        (!('allowedEquipmentIds' in data) || isValidBoundedStringList(data.allowedEquipmentIds, 100)) &&
+        (!('allowedAppIds' in data) || isValidBoundedStringList(data.allowedAppIds, 100));
+    }
+
+    function isValidUserPrivateInfo(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'updatedAt']) &&
+        data.uid is string && data.uid == userId && data.uid.size() <= 128 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidEquipmentSummary(data, equipmentId) {
+      return data.keys().hasAll(['id', 'manufacturer', 'model', 'category', 'ownerId', 'hidden', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'manufacturer', 'model', 'category', 'ownerId', 'hidden', 'createdAt', 'updatedAt']) &&
+        data.id is string && data.id == equipmentId && data.id.size() <= 128 &&
+        data.manufacturer is string && data.manufacturer.size() >= 1 && data.manufacturer.size() <= 80 &&
+        data.model is string && data.model.size() >= 1 && data.model.size() <= 80 &&
+        data.category is string && data.category.size() >= 1 && data.category.size() <= 80 &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.hidden is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTrainingContentSummary(data, contentId) {
+      return data.keys().hasAll(['id', 'title', 'equipmentId', 'categoryId', 'accessLevel', 'hidden', 'ownerId', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'title', 'equipmentId', 'categoryId', 'accessLevel', 'hidden', 'ownerId', 'createdAt', 'updatedAt']) &&
+        data.id is string && data.id == contentId && data.id.size() <= 128 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 180 &&
+        data.equipmentId is string && data.equipmentId.size() <= 128 &&
+        data.categoryId is string && isValidId(data.categoryId) &&
+        data.accessLevel in ['public', 'restricted'] &&
+        data.hidden is bool &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidScopedAppPublication(data, appId) {
+      return data.keys().hasAll([
+          'id',
+          'publicationCode',
+          'slug',
+          'scopeType',
+          'targetId',
+          'ownerId',
+          'published',
+          'accessMode',
+          'allowedContentIds',
+          'allowed3DAssetIds',
+          'allowedRoles',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'publicationCode',
+          'slug',
+          'scopeType',
+          'targetId',
+          'ownerId',
+          'published',
+          'accessMode',
+          'allowedContentIds',
+          'allowed3DAssetIds',
+          'allowedRoles',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.id is string && data.id == appId && data.id.size() <= 128 &&
+        isValidUpperCode(data.publicationCode) &&
+        isValidSlug(data.slug) &&
+        data.scopeType in ['equipment', 'category', 'content'] &&
+        isValidId(data.targetId) &&
+        isValidId(data.ownerId) &&
+        data.published is bool &&
+        data.accessMode in ['public', 'authenticated', 'private', 'restricted'] &&
+        isValidBoundedStringList(data.allowedContentIds, 100) &&
+        isValidBoundedStringList(data.allowed3DAssetIds, 50) &&
+        isValidBoundedStringList(data.allowedRoles, 10) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAppAccessLog(data, logId) {
+      return data.keys().hasAll(['id', 'appId', 'actorUid', 'deviceType', 'accessedAt']) &&
+        data.keys().hasOnly(['id', 'appId', 'actorUid', 'deviceType', 'accessedAt']) &&
+        data.id is string && data.id == logId && data.id.size() <= 128 &&
+        isValidId(data.appId) &&
+        isValidId(data.actorUid) &&
+        data.deviceType in ['Android', 'iOS', 'Desktop'] &&
+        data.accessedAt is timestamp;
+    }
+
+    // Users public-safe role documents (no PII)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isAdmin() || (isSignedIn() && request.auth.uid == userId));
+      allow list: if isAdmin();
+
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidUserPublicProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            request.auth.uid == userId &&
+            incoming().uid == request.auth.uid &&
+            incoming().role == 'user' &&
+            incoming().active == true &&
+            (!('canGenerateApps' in incoming()) || incoming().canGenerateApps == false) &&
+            (!('canManageEquipment' in incoming()) || incoming().canManageEquipment == false) &&
+            (!('canManageTrainings' in incoming()) || incoming().canManageTrainings == false) &&
+            (!('allEquipmentAccess' in incoming()) || incoming().allEquipmentAccess == false)
+          )
+        );
+
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidUserPublicProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            request.auth.uid == userId &&
+            incoming().role == existing().role &&
+            incoming().active == existing().active &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isValidId(userId) && isAdmin();
+
+      // Strictly isolated PII subcollection
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && (isAdmin() || (isSignedIn() && request.auth.uid == userId));
+        allow list: if isAdmin() || (isSignedIn() && request.auth.uid == userId);
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(docId) &&
+          (isAdmin() || request.auth.uid == userId) &&
+          isValidUserPrivateInfo(incoming(), userId) &&
+          incoming().updatedAt == request.time;
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(docId) &&
+          (isAdmin() || request.auth.uid == userId) &&
+          isValidUserPrivateInfo(incoming(), userId) &&
+          incoming().uid == existing().uid &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(docId) && isAdmin();
+      }
+    }
+
+    // Central Equipment Catalog: Blocked completely for USER role
+    match /equipment/{equipmentId} {
+      allow get: if isValidId(equipmentId) && (isAdmin() || instructorCanAccessEquipmentId(equipmentId));
+      allow list: if isAdmin() || (
+        isActiveInstructor() && (
+          getUserDoc(request.auth.uid).allEquipmentAccess == true ||
+          resource.data.id in getUserDoc(request.auth.uid).allowedEquipmentIds
+        )
+      );
+      allow create: if isVerifiedUser() &&
+        isValidId(equipmentId) &&
+        isValidEquipmentSummary(incoming(), equipmentId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            isActiveInstructor() &&
+            getUserDoc(request.auth.uid).canManageEquipment == true &&
+            incoming().ownerId == request.auth.uid
+          )
+        );
+      allow update: if isVerifiedUser() &&
+        isValidId(equipmentId) &&
+        isValidEquipmentSummary(incoming(), equipmentId) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            instructorCanAccessEquipmentId(equipmentId) &&
+            getUserDoc(request.auth.uid).canManageEquipment == true &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['manufacturer', 'model', 'category', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(equipmentId) && isAdmin();
+    }
+
+    // Central Training Contents: Blocked completely for USER role (users read scoped bundles via published apps)
+    match /contents/{contentId} {
+      allow get: if isValidId(contentId) && (
+        isAdmin() ||
+        instructorCanAccessEquipmentId(resource.data.equipmentId)
+      );
+      allow list: if isAdmin() || (
+        isActiveInstructor() && (
+          getUserDoc(request.auth.uid).allEquipmentAccess == true ||
+          resource.data.equipmentId in getUserDoc(request.auth.uid).allowedEquipmentIds
+        )
+      );
+      allow create: if isVerifiedUser() &&
+        isValidId(contentId) &&
+        isValidTrainingContentSummary(incoming(), contentId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            isActiveInstructor() &&
+            getUserDoc(request.auth.uid).canManageTrainings == true &&
+            incoming().ownerId == request.auth.uid &&
+            instructorCanAccessEquipmentId(incoming().equipmentId)
+          )
+        );
+      allow update: if isVerifiedUser() &&
+        isValidId(contentId) &&
+        isValidTrainingContentSummary(incoming(), contentId) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            instructorCanAccessEquipmentId(existing().equipmentId) &&
+            getUserDoc(request.auth.uid).canManageTrainings == true &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'categoryId', 'accessLevel', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(contentId) && isAdmin();
+    }
+
+    // Individual Scoped App Publications
+    match /apps/{appId} {
+      allow get: if isValidId(appId) && (
+        isAdmin() ||
+        (isActiveInstructor() && resource.data.ownerId == request.auth.uid) ||
+        (resource.data.published == true && (
+          resource.data.accessMode == 'public' ||
+          isSignedIn()
+        ))
+      );
+      allow list: if isAdmin() || (isActiveInstructor() && resource.data.ownerId == request.auth.uid);
+      allow create: if isVerifiedUser() &&
+        isValidId(appId) &&
+        isValidScopedAppPublication(incoming(), appId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (incoming().scopeType != 'equipment' || exists(/databases/$(database)/documents/equipment/$(incoming().targetId))) && (
+          isAdmin() || (
+            instructorCanGenerateApps() &&
+            incoming().ownerId == request.auth.uid &&
+            (incoming().scopeType != 'equipment' || instructorCanAccessEquipmentId(incoming().targetId))
+          )
+        );
+      allow update: if isVerifiedUser() &&
+        isValidId(appId) &&
+        isValidScopedAppPublication(incoming(), appId) &&
+        incoming().id == existing().id &&
+        incoming().publicationCode == existing().publicationCode &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            instructorCanGenerateApps() &&
+            existing().ownerId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'published',
+              'accessMode',
+              'allowedContentIds',
+              'allowed3DAssetIds',
+              'allowedRoles',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(appId) && (
+        isAdmin() || (instructorCanGenerateApps() && resource.data.ownerId == request.auth.uid)
+      );
+    }
+
+    // App Access Logs
+    match /appAccessLogs/{logId} {
+      allow get, list: if isAdmin() || isActiveInstructor();
+      allow create: if isVerifiedUser() &&
+        isValidId(logId) &&
+        isValidAppAccessLog(incoming(), logId) &&
+        incoming().actorUid == request.auth.uid &&
+        incoming().accessedAt == request.time &&
+        exists(/databases/$(database)/documents/apps/$(incoming().appId));
+      allow update, delete: if isValidId(logId) && isAdmin();
+    }
+  }
+}

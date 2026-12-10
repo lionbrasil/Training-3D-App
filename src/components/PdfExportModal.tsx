@@ -98,11 +98,14 @@ export const PdfExportModal: React.FC<PdfExportModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/65 flex items-end sm:items-center justify-center p-0 sm:p-4 overflow-y-auto">
-      <div className="bg-white dark:bg-[#131E2E] w-full max-w-xl rounded-t-3xl sm:rounded-2xl border border-slate-200 dark:border-[#2A394E] shadow-2xl overflow-hidden my-0 sm:my-auto max-h-[94vh] overflow-y-auto">
-        <div className="bg-[#101B2D] dark:bg-[#0E1726] text-white px-6 py-4 flex items-center justify-between border-b border-transparent dark:border-[#2A394E]">
+    <div className="fixed inset-0 z-50 bg-black/65 flex items-end sm:items-center justify-center p-0 sm:p-4 overflow-y-auto overscroll-contain">
+      <div
+        className="bg-white dark:bg-[#131E2E] w-full max-w-xl rounded-t-3xl sm:rounded-2xl border border-slate-200 dark:border-[#2A394E] shadow-2xl overflow-hidden my-0 sm:my-auto max-h-[92dvh] overflow-y-auto"
+        style={{ paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))' }}
+      >
+        <div className="bg-[#101B2D] dark:bg-[#0E1726] text-white px-5 py-3.5 flex items-center justify-between border-b border-transparent dark:border-[#2A394E]">
           <div className="flex items-center gap-2.5">
-            <FileText className="w-5 h-5 text-[#F28C28]" />
+            <FileText className="w-5 h-5 text-[#F28C28] shrink-0" />
             <div>
               <h2 className="font-display text-base font-bold">Gerar Catálogo Técnico em PDF</h2>
               <p className="text-[11px] text-slate-300 dark:text-[#9FB0C7]">
@@ -114,13 +117,13 @@ export const PdfExportModal: React.FC<PdfExportModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Fechar"
-            className="p-1.5 rounded-lg hover:bg-white/10 cursor-pointer"
+            className="min-h-[48px] min-w-[48px] flex items-center justify-center rounded-lg hover:bg-white/10 cursor-pointer shrink-0"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        <div className="p-6 space-y-5">
+        <div className="p-5 sm:p-6 space-y-5">
           <div>
             <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-[#9FB0C7] mb-2">
               Escopo da Exportação
@@ -136,7 +139,7 @@ export const PdfExportModal: React.FC<PdfExportModalProps> = ({
                   key={opt.id}
                   type="button"
                   onClick={() => setScope(opt.id as PdfExportScope)}
-                  className={`px-3 py-2.5 rounded-lg border text-xs font-semibold text-left transition-colors cursor-pointer ${
+                  className={`min-h-[48px] px-3 py-2.5 rounded-lg border text-xs font-semibold text-left transition-colors cursor-pointer ${
                     scope === opt.id
                       ? 'bg-[#101B2D] dark:bg-[#1B2738] text-white border-[#101B2D] dark:border-[#F28C28]'
                       : 'bg-slate-50 dark:bg-[#182436] text-[#101B2D] dark:text-[#E9EDF2] border-slate-200 dark:border-[#2A394E] hover:border-[#F28C28]'
@@ -156,7 +159,7 @@ export const PdfExportModal: React.FC<PdfExportModalProps> = ({
               <select
                 value={selectedContentId}
                 onChange={(e) => setSelectedContentId(e.target.value)}
-                className="w-full px-3 py-2.5 rounded-lg border border-slate-300 dark:border-[#2A394E] text-sm bg-white dark:bg-[#1B2738] text-[#101B2D] dark:text-[#E9EDF2]"
+                className="w-full min-h-[48px] px-3 py-2.5 rounded-lg border border-slate-300 dark:border-[#2A394E] text-base sm:text-sm bg-white dark:bg-[#1B2738] text-[#101B2D] dark:text-[#E9EDF2]"
               >
                 {contents.map((c) => (
                   <option key={c.id} value={c.id}>
@@ -175,7 +178,7 @@ export const PdfExportModal: React.FC<PdfExportModalProps> = ({
               <select
                 value={selectedEquipmentModel}
                 onChange={(e) => setSelectedEquipmentModel(e.target.value)}
-                className="w-full px-3 py-2.5 rounded-lg border border-slate-300 dark:border-[#2A394E] text-sm bg-white dark:bg-[#1B2738] text-[#101B2D] dark:text-[#E9EDF2]"
+                className="w-full min-h-[48px] px-3 py-2.5 rounded-lg border border-slate-300 dark:border-[#2A394E] text-base sm:text-sm bg-white dark:bg-[#1B2738] text-[#101B2D] dark:text-[#E9EDF2]"
               >
                 {equipmentList.map((eq) => (
                   <option key={eq.id} value={eq.model}>
@@ -194,7 +197,7 @@ export const PdfExportModal: React.FC<PdfExportModalProps> = ({
               <select
                 value={selectedCategoryId}
                 onChange={(e) => setSelectedCategoryId(e.target.value)}
-                className="w-full px-3 py-2.5 rounded-lg border border-slate-300 dark:border-[#2A394E] text-sm bg-white dark:bg-[#1B2738] text-[#101B2D] dark:text-[#E9EDF2]"
+                className="w-full min-h-[48px] px-3 py-2.5 rounded-lg border border-slate-300 dark:border-[#2A394E] text-base sm:text-sm bg-white dark:bg-[#1B2738] text-[#101B2D] dark:text-[#E9EDF2]"
               >
                 {categories.map((cat) => (
                   <option key={cat.id} value={cat.id}>
@@ -223,7 +226,7 @@ export const PdfExportModal: React.FC<PdfExportModalProps> = ({
               type="button"
               disabled={generating || filteredItems.length === 0}
               onClick={() => handleExport('download')}
-              className="py-2.5 px-4 rounded-lg bg-[#F28C28] hover:bg-[#e07d1d] disabled:opacity-50 text-[#101B2D] text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              className="min-h-[48px] py-2.5 px-4 rounded-lg bg-[#F28C28] hover:bg-[#e07d1d] disabled:opacity-50 text-[#101B2D] text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <Download className="w-4 h-4" />
               {generating ? 'Gerando...' : 'Salvar PDF'}
@@ -233,7 +236,7 @@ export const PdfExportModal: React.FC<PdfExportModalProps> = ({
               type="button"
               disabled={generating || filteredItems.length === 0}
               onClick={() => handleExport('share')}
-              className="py-2.5 px-4 rounded-lg bg-[#101B2D] dark:bg-[#202A36] hover:bg-[#202A36] dark:hover:bg-[#2A394E] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 border border-transparent dark:border-[#2A394E] cursor-pointer"
+              className="min-h-[48px] py-2.5 px-4 rounded-lg bg-[#101B2D] dark:bg-[#202A36] hover:bg-[#202A36] dark:hover:bg-[#2A394E] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 border border-transparent dark:border-[#2A394E] cursor-pointer"
             >
               <Share2 className="w-4 h-4 text-[#F28C28]" />
               Compartilhar
@@ -243,7 +246,7 @@ export const PdfExportModal: React.FC<PdfExportModalProps> = ({
               type="button"
               disabled={generating || filteredItems.length === 0}
               onClick={() => handleExport('print')}
-              className="py-2.5 px-4 rounded-lg border border-slate-300 dark:border-[#2A394E] bg-white dark:bg-[#1B2738] hover:border-[#F28C28] disabled:opacity-50 text-[#101B2D] dark:text-[#E9EDF2] text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              className="min-h-[48px] py-2.5 px-4 rounded-lg border border-slate-300 dark:border-[#2A394E] bg-white dark:bg-[#1B2738] hover:border-[#F28C28] disabled:opacity-50 text-[#101B2D] dark:text-[#E9EDF2] text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <Printer className="w-4 h-4" />
               Imprimir

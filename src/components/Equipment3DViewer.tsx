@@ -5,6 +5,7 @@ import { OrbitControls } from '@react-three/drei';
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 import { STLLoader } from 'three/addons/loaders/STLLoader.js';
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
@@ -58,7 +59,11 @@ import {
   TrainingWorkspaceMode,
 } from '../types/mining';
 import { validateUploadedFile } from '../utils/security';
-import { getBinary3DAssetLocal } from '../db/indexedDb';
+import {
+  getAllBinary3DAssetIdsLocal,
+  getBinary3DAssetLocal,
+  saveBinary3DAssetLocal,
+} from '../db/indexedDb';
 import {
   Annotations3DLayer,
   AnnotationTransformMode,
@@ -75,6 +80,18 @@ import {
   initializeHandLandmarker,
 } from '../services/handTrackingService';
 import { DetectedComponentInfo } from './ComponentInspectionDrawer';
+import { Mobile3DHud, Mobile3DPartItem, Mobile3DTabId } from './Mobile3DHud';
+import {
+  CameraPresetId,
+  classifyTapGesture,
+  computeCameraPresetPose,
+  emitMobile3DActive,
+  QualityPreset,
+  resolveAssetOfflineAvailability,
+  resolveQualityConfig,
+  TapPoint,
+} from '../utils/mobile3dUtils';
+import { buildAppAssetUrl } from '../services/authService';
 
 export type MiningModel3DType = 'excavator' | 'haul_truck' | 'hydraulic_unit';
 
@@ -177,6 +194,10 @@ interface Equipment3DViewerProps {
   onSceneImagesChange?: (nextImages: Scene3DImageItem[], auditAction?: string) => void;
   onPhotoCaptured?: (dataUrl: string) => void;
   onNotify?: (msg: string, type?: 'success' | 'error' | 'info') => void;
+  deviceMode?: 'auto' | 'mobile' | 'desktop';
+  activeAppId?: string;
+  offlineCachedIds?: Set<string>;
+  onAssetCachedOffline?: (assetId: string) => void;
 }
 
 export type ImplementDragKey =
@@ -1459,6 +1480,14 @@ interface SceneRigProps {
   }) => void;
   onCaptureRef: React.MutableRefObject<(() => string | null) | null>;
   onGlReady?: (gl: THREE.WebGLRenderer) => void;
+  loadRetryKey?: number;
+  isolatedPartId?: string | null;
+  hiddenPartIds?: string[];
+  onInvalidateRef?: React.MutableRefObject<(() => void) | null>;
+  onAssetCachedOffline?: (assetId: string) => void;
+  onWebglContextChange?: (lost: boolean) => void;
+  onDoubleTapPart?: (componentId?: string) => void;
+  activeAppId?: string;
 }
 
 const MiningEquipmentScene: React.FC<SceneRigProps> = ({
@@ -1508,8 +1537,16 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
   onCustomLoadState,
   onCaptureRef,
   onGlReady,
+  loadRetryKey = 0,
+  isolatedPartId = null,
+  hiddenPartIds = [],
+  onInvalidateRef,
+  onAssetCachedOffline,
+  onWebglContextChange,
+  onDoubleTapPart,
+  activeAppId,
 }) => {
-  const { gl, scene, camera } = useThree();
+  const { gl, scene, camera, invalidate } = useThree();
   const rootGroupRef = useRef<THREE.Group | null>(null);
   const partsRef = useRef<ExplodablePart[]>([]);
   const partMeshLookupRef = useRef<Record<string, THREE.Object3D>>({});
@@ -1517,16 +1554,61 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
   const cycleClockRef = useRef(0);
   const componentsMetaRef = useRef(componentsMeta);
   const offsetsDirtyRef = useRef(true);
+  const documentHiddenRef = useRef(
+    typeof document !== 'undefined' ? document.visibilityState === 'hidden' : false
+  );
+  const pointerDownMetaRef = useRef<{
+    pos: TapPoint;
+    at: number;
+    multiTouch: boolean;
+    pointerId: number;
+  } | null>(null);
+  const activePointerIdsRef = useRef<Set<number>>(new Set());
+  const lastTapMetaRef = useRef<{ time: number; pos: TapPoint | null }>({ time: 0, pos: null });
   const [componentCenters, setComponentCenters] = useState<Record<string, [number, number, number]>>({});
 
   useEffect(() => {
     componentsMetaRef.current = componentsMeta;
     offsetsDirtyRef.current = true;
-  }, [componentsMeta]);
+    invalidate();
+  }, [componentsMeta, invalidate]);
 
   useEffect(() => {
     onGlReady?.(gl);
-  }, [gl, onGlReady]);
+    if (onInvalidateRef) {
+      onInvalidateRef.current = () => invalidate();
+    }
+    const canvas = gl.domElement;
+    const handleContextLost = (ev: Event) => {
+      ev.preventDefault();
+      onWebglContextChange?.(true);
+    };
+    const handleContextRestored = () => {
+      onWebglContextChange?.(false);
+      invalidate();
+    };
+    canvas.addEventListener('webglcontextlost', handleContextLost);
+    canvas.addEventListener('webglcontextrestored', handleContextRestored);
+    return () => {
+      canvas.removeEventListener('webglcontextlost', handleContextLost);
+      canvas.removeEventListener('webglcontextrestored', handleContextRestored);
+      if (onInvalidateRef) {
+        onInvalidateRef.current = null;
+      }
+    };
+  }, [gl, onGlReady, onInvalidateRef, onWebglContextChange, invalidate]);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      const hidden = document.visibilityState === 'hidden';
+      documentHiddenRef.current = hidden;
+      if (!hidden) {
+        invalidate();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [invalidate]);
 
   // Smooth kinematic interpolators
   const smoothRef = useRef({
@@ -1637,7 +1719,7 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
     };
   }, [gl, scene, camera, modelName, onCaptureRef, focusComponentRef, exportGlbRef, cameraPresetRef]);
 
-  // Apply component-level visibility, opacity, X-ray, highlight & fault tint
+  // Apply component-level visibility (isolated / hidden), opacity, X-ray, highlight & fault tint
   const applyVisualOverrides = React.useCallback(() => {
     const parts = partsRef.current;
     if (!parts.length) return;
@@ -1646,11 +1728,14 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
         .filter((f) => f.showVisualIndicator !== false)
         .map((f) => f.componentId)
     );
+    const localHiddenSet = new Set(hiddenPartIds || []);
 
     for (const part of parts) {
       const meta = componentsMeta?.[part.componentId];
-      const isHidden = meta?.hidden === true;
-      part.mesh.visible = !isHidden;
+      const hiddenByMeta = meta?.hidden === true;
+      const hiddenByLocal = localHiddenSet.has(part.componentId);
+      const hiddenByIsolation = Boolean(isolatedPartId && part.componentId !== isolatedPartId);
+      part.mesh.visible = !hiddenByMeta && !hiddenByLocal && !hiddenByIsolation;
 
       const isSelected = part.componentId === selectedComponentId;
       const isFaulted = faultIds.has(part.componentId);
@@ -1694,7 +1779,8 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
         }
       });
     }
-  }, [componentsMeta, selectedComponentId, xrayMode, faultMarkers]);
+    invalidate();
+  }, [componentsMeta, selectedComponentId, xrayMode, faultMarkers, isolatedPartId, hiddenPartIds, invalidate]);
 
   useEffect(() => {
     applyVisualOverrides();
@@ -1832,16 +1918,32 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
             });
             return local.blob.arrayBuffer();
           }
+        } else {
+          // Check IndexedDB automatic offline cache even if flag wasn't set on metadata
+          const cachedLocal = await getBinary3DAssetLocal(activeAsset.id).catch(() => null);
+          if (cachedLocal?.blob) {
+            onAssetCachedOffline?.(activeAsset.id);
+            onCustomLoadState({
+              loading: true,
+              progress: 72,
+              stage: 'Carregando modelo 3D em cache offline...',
+              error: null,
+              hasAnim: false,
+            });
+            return cachedLocal.blob.arrayBuffer();
+          }
         }
-        const sourceUrl = activeAsset.fileServerUrl || activeAsset.fileDataUrl;
-        if (!sourceUrl) {
+        const rawSourceUrl = activeAsset.fileServerUrl || activeAsset.fileDataUrl;
+        if (!rawSourceUrl) {
           throw new Error('Arquivo 3D não encontrado no armazenamento local nem no servidor.');
         }
+        const sourceUrl = buildAppAssetUrl(rawSourceUrl, activeAppId);
         const response = await fetch(sourceUrl);
         if (!response.ok) {
           throw new Error(`Falha ao baixar modelo 3D (HTTP ${response.status}).`);
         }
         const total = Number(response.headers.get('content-length') || activeAsset.fileSize || 0);
+        let resultBuffer: ArrayBuffer;
         if (response.body && total > 0 && !sourceUrl.startsWith('data:')) {
           const reader = response.body.getReader();
           const chunks: Uint8Array[] = [];
@@ -1869,17 +1971,44 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
             combined.set(chunk, offset);
             offset += chunk.byteLength;
           }
-          return combined.buffer;
+          resultBuffer = combined.buffer;
+        } else {
+          onCustomLoadState({
+            loading: true,
+            progress: 65,
+            stage: 'Preparando geometria 3D...',
+            error: null,
+            hasAnim: false,
+          });
+          resultBuffer = await response.arrayBuffer();
         }
-        onCustomLoadState({
-          loading: true,
-          progress: 65,
-          stage: 'Preparando geometria 3D...',
-          error: null,
-          hasAnim: false,
-        });
-        return response.arrayBuffer();
+
+        // Cache remote 3D binary automatically in IndexedDB for offline field use
+        if (!cancelled && resultBuffer.byteLength > 0) {
+          const mimeType =
+            kind === 'glb'
+              ? 'model/gltf-binary'
+              : kind === 'gltf'
+              ? 'model/gltf+json'
+              : 'application/octet-stream';
+          saveBinary3DAssetLocal({
+            id: activeAsset.id,
+            fileName: activeAsset.fileName || `${activeAsset.name}.${kind}`,
+            mimeType,
+            size: resultBuffer.byteLength,
+            blob: new Blob([resultBuffer], { type: mimeType }),
+            savedAt: new Date().toISOString(),
+          })
+            .then(() => {
+              if (!cancelled) onAssetCachedOffline?.(activeAsset.id);
+            })
+            .catch(() => undefined);
+        }
+
+        return resultBuffer;
       };
+
+      let activeDracoLoader: DRACOLoader | null = null;
 
       (async () => {
         try {
@@ -1897,12 +2026,38 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
           const customParts: ExplodablePart[] = [];
           const customHandles: RigHandles = {};
 
+          const registerMaterialAndTextures = (mat: THREE.Material) => {
+            disposables.push(mat);
+            const std = mat as THREE.MeshStandardMaterial;
+            const texKeys = [
+              'map',
+              'normalMap',
+              'roughnessMap',
+              'metalnessMap',
+              'aoMap',
+              'emissiveMap',
+              'alphaMap',
+              'bumpMap',
+            ] as const;
+            texKeys.forEach((k) => {
+              const t = std[k];
+              if (t && typeof t.dispose === 'function') disposables.push(t);
+            });
+          };
+
           if (kind === 'glb' || kind === 'gltf') {
+            const dracoLoader = new DRACOLoader();
+            dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.7/');
+            activeDracoLoader = dracoLoader;
+
             const loader = new GLTFLoader();
+            loader.setDRACOLoader(dracoLoader);
             loader.parse(
               buffer,
               '',
               (gltf) => {
+                dracoLoader.dispose();
+                if (activeDracoLoader === dracoLoader) activeDracoLoader = null;
                 if (cancelled || !rootGroupRef.current) return;
                 const wrapped = normalizeAndRegisterLoadedModel(
                   gltf.scene,
@@ -1925,9 +2080,9 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
                   if (mesh.isMesh) {
                     if (mesh.geometry) disposables.push(mesh.geometry);
                     if (Array.isArray(mesh.material)) {
-                      mesh.material.forEach((m) => disposables.push(m));
+                      mesh.material.forEach(registerMaterialAndTextures);
                     } else if (mesh.material) {
-                      disposables.push(mesh.material);
+                      registerMaterialAndTextures(mesh.material);
                     }
                   }
                 });
@@ -1936,9 +2091,12 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
                 handlesRef.current = customHandles;
                 publishDetectedParts(customParts);
                 applyVisualOverrides();
+                invalidate();
                 onCustomLoadState({ loading: false, progress: null, stage: '', error: null, hasAnim });
               },
               () => {
+                dracoLoader.dispose();
+                if (activeDracoLoader === dracoLoader) activeDracoLoader = null;
                 if (!cancelled) {
                   onCustomLoadState({
                     loading: false,
@@ -1974,6 +2132,7 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
             handlesRef.current = customHandles;
             publishDetectedParts(customParts);
             applyVisualOverrides();
+            invalidate();
             onCustomLoadState({ loading: false, progress: null, stage: '', error: null, hasAnim: false });
           } else if (kind === 'obj') {
             const loader = new OBJLoader();
@@ -2005,6 +2164,7 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
             handlesRef.current = customHandles;
             publishDetectedParts(customParts);
             applyVisualOverrides();
+            invalidate();
             onCustomLoadState({ loading: false, progress: null, stage: '', error: null, hasAnim: false });
           }
         } catch (err) {
@@ -2019,12 +2179,35 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
           }
         }
       })();
+
+      return () => {
+        cancelled = true;
+        activeDracoLoader?.dispose();
+        handlesRef.current.mixer?.stopAllAction();
+        container.clear();
+        const uniqueDisposables = new Set(disposables);
+        uniqueDisposables.forEach((d) => {
+          try {
+            d.dispose();
+          } catch {
+            // ignore redundant dispose
+          }
+        });
+      };
     }
 
     return () => {
       cancelled = true;
+      handlesRef.current.mixer?.stopAllAction();
       container.clear();
-      disposables.forEach((d) => d.dispose());
+      const uniqueDisposables = new Set(disposables);
+      uniqueDisposables.forEach((d) => {
+        try {
+          d.dispose();
+        } catch {
+          // ignore redundant dispose
+        }
+      });
     };
   }, [
     modelType,
@@ -2036,21 +2219,22 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
     optimizeTextures,
     isCustomFileAsset,
     isSoftwareGl,
+    loadRetryKey,
   ]);
 
-  // Real-Time R3F Frame Loop: Kinematics, AutoCycle, Exploded View, Smooth Camera Presets & Zoom/Rotate buttons
+  // Real-Time R3F Frame Loop: Kinematics, AutoCycle, Exploded View, Smooth Camera Presets & On-Demand Invalidation
   useFrame((_, rawDelta) => {
+    if (documentHiddenRef.current) return;
     const dt = Math.min(0.05, rawDelta);
     const target = kinematicsRef.current;
     const handles = handlesRef.current;
     const s = smoothRef.current;
 
-    // 1. Auto Cycle kinematics
+    // 1. Auto Cycle kinematics (only when articulated equipment OR custom file with embedded animations)
     if (target.autoCycle) {
       cycleClockRef.current += dt;
       const t = cycleClockRef.current;
       if (isCustomFileAsset) {
-        target.customYaw += dt * 0.85;
         if (handles.mixer) {
           handles.mixer.update(dt);
         }
@@ -2251,9 +2435,86 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
 
       controls.update();
     }
+
+    const needsMoreFrames =
+      (target.autoCycle && (!isCustomFileAsset || Boolean(handles.mixer))) ||
+      Boolean(target.autoOrbit) ||
+      Boolean(cameraPresetRef.current) ||
+      Math.abs(zoomDeltaRef.current) > 0.001 ||
+      Math.abs(orbitRotateDeltaRef.current.azimuth) > 0.0001 ||
+      Math.abs(orbitRotateDeltaRef.current.polar) > 0.0001 ||
+      Math.abs(s.explode - explodeRef.current) > 0.002 ||
+      Math.abs(s.swing - target.swingAngle) > 0.001 ||
+      Math.abs(s.boom - target.boomAngle) > 0.001 ||
+      Math.abs(s.stick - target.stickAngle) > 0.001 ||
+      Math.abs(s.bucket - target.bucketAngle) > 0.001 ||
+      Math.abs(s.blade - target.bladeAngle) > 0.001 ||
+      Math.abs(s.track - target.trackOffset) > 0.001 ||
+      Math.abs(s.dump - target.dumpAngle) > 0.001 ||
+      Math.abs(s.steer - target.steerAngle) > 0.001 ||
+      Math.abs(s.drive - target.driveOffset) > 0.001 ||
+      Math.abs(s.rod - target.rodExtend) > 0.001 ||
+      Math.abs(s.customYaw - target.customYaw) > 0.001 ||
+      Math.abs(s.customPitch - target.customPitch) > 0.001 ||
+      Math.abs(s.customLift - target.customLift) > 0.001 ||
+      Math.abs(s.customPartRotZ - target.selectedCustomPartRotZ) > 0.001 ||
+      Math.abs(s.customPartLiftY - target.selectedCustomPartLiftY) > 0.001 ||
+      Boolean(target.pumpRunning);
+
+    if (needsMoreFrames) {
+      invalidate();
+    }
   });
 
   const handleGroupPointerDown = (e: ThreeEvent<PointerEvent>) => {
+    const pid = e.nativeEvent.pointerId;
+    activePointerIdsRef.current.add(pid);
+    const isMulti = activePointerIdsRef.current.size > 1;
+    const hitObj = e.object;
+    const implementKey = hitObj.userData.implementKey as ImplementDragKey | undefined;
+
+    pointerDownMetaRef.current = {
+      pos: { x: e.nativeEvent.clientX, y: e.nativeEvent.clientY },
+      at: performance.now(),
+      multiTouch: isMulti,
+      pointerId: pid,
+    };
+
+    // Start direct implement drag immediately when explicitly in manipulate mode or Shift-dragging
+    if (
+      !isMulti &&
+      !placementAnnotationDraft?.active &&
+      implementKey &&
+      (interactionMode === 'manipulate' || e.shiftKey)
+    ) {
+      e.stopPropagation();
+      onStartDirectImplementDrag(implementKey, e.nativeEvent.clientX, e.nativeEvent.clientY);
+    }
+  };
+
+  const handleGroupPointerUp = (e: ThreeEvent<PointerEvent>) => {
+    const pid = e.nativeEvent.pointerId;
+    const wasMulti = activePointerIdsRef.current.size > 1 || pointerDownMetaRef.current?.multiTouch;
+    activePointerIdsRef.current.delete(pid);
+
+    const startMeta = pointerDownMetaRef.current;
+    if (!startMeta || startMeta.pointerId !== pid) return;
+    pointerDownMetaRef.current = null;
+
+    const nowMs = performance.now();
+    const { kind, nextLastTapTime, nextLastTapPos } = classifyTapGesture({
+      startPos: startMeta.pos,
+      endPos: { x: e.nativeEvent.clientX, y: e.nativeEvent.clientY },
+      elapsedMs: nowMs - startMeta.at,
+      isMultiTouch: Boolean(wasMulti),
+      lastTapTime: lastTapMetaRef.current.time,
+      lastTapPos: lastTapMetaRef.current.pos,
+      nowMs,
+    });
+    lastTapMetaRef.current = { time: nextLastTapTime, pos: nextLastTapPos };
+
+    if (kind === 'ignore') return;
+
     const hitObj = e.object;
     const partTitle = String(hitObj.userData.partTitle || '');
     const partSpec = String(hitObj.userData.partSpec || '');
@@ -2295,13 +2556,20 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
           }
         : undefined;
       onSelectPart(partTitle, partSpec, implementKey, hitObj, componentId || undefined, detectedMeta);
-    }
 
-    // Start real-time direct 3D implement manipulation when in 'manipulate' mode or holding Shift
-    if (implementKey && (interactionMode === 'manipulate' || e.shiftKey)) {
-      e.stopPropagation();
-      onStartDirectImplementDrag(implementKey, e.nativeEvent.clientX, e.nativeEvent.clientY);
+      if (kind === 'double_tap') {
+        if (componentId) {
+          focusComponentRef.current?.(componentId);
+          invalidate();
+        }
+        onDoubleTapPart?.(componentId || undefined);
+      }
     }
+  };
+
+  const handleGroupPointerCancel = (e: ThreeEvent<PointerEvent>) => {
+    activePointerIdsRef.current.delete(e.nativeEvent.pointerId);
+    pointerDownMetaRef.current = null;
   };
 
   const scenarioLightScale = activeScenario?.lightIntensity ?? 1.25;
@@ -2370,7 +2638,12 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
           position={[machineOffset[0], machineOffset[1], machineOffset[2]]}
           rotation={[0, machineRotY, 0]}
         >
-          <group ref={rootGroupRef} onPointerDown={handleGroupPointerDown} />
+          <group
+            ref={rootGroupRef}
+            onPointerDown={handleGroupPointerDown}
+            onPointerUp={handleGroupPointerUp}
+            onPointerCancel={handleGroupPointerCancel}
+          />
           <Annotations3DLayer
             annotations={annotations}
             faultMarkers={faultMarkers}
@@ -2459,6 +2732,10 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
   onSceneImagesChange,
   onPhotoCaptured,
   onNotify,
+  deviceMode = 'auto',
+  activeAppId,
+  offlineCachedIds,
+  onAssetCachedOffline,
 }) => {
   const effectiveInteractionSettings = interactionSettings || DEFAULT_INTERACTION_SETTINGS;
   const isSoftwareGl = useMemo(() => detectSoftwareWebGL(), []);
@@ -2477,7 +2754,12 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
   const focusComponentRef = useRef<((componentId: string) => void) | null>(null);
   const exportGlbRef = useRef<(() => Promise<void>) | null>(null);
   const glInstanceRef = useRef<THREE.WebGLRenderer | null>(null);
+  const invalidateFnRef = useRef<(() => void) | null>(null);
   const holdTimerRef = useRef<number | null>(null);
+
+  const triggerInvalidate = React.useCallback(() => {
+    invalidateFnRef.current?.();
+  }, []);
 
   const [interactionMode, setInteractionMode] = useState<'orbit' | 'manipulate'>('orbit');
   const [draggingImplement, setDraggingImplement] = useState<ImplementDragKey | null>(null);
@@ -2500,6 +2782,81 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
   const [customLoadError, setCustomLoadError] = useState<string | null>(null);
   const [hasCustomAnimations, setHasCustomAnimations] = useState(false);
   const [kinUi, setKinUi] = useState<KinematicsTarget>({ ...INITIAL_KINEMATICS });
+
+  // Mobile UX, Performance & Offline States
+  const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>(() =>
+    typeof window !== 'undefined'
+      ? { w: window.innerWidth, h: window.innerHeight }
+      : { w: 1280, h: 800 }
+  );
+  const [qualityPreset, setQualityPreset] = useState<QualityPreset>('auto');
+  const [mobileActiveTab, setMobileActiveTab] = useState<Mobile3DTabId | null>(null);
+  const [mobileControlsHidden, setMobileControlsHidden] = useState(false);
+  const [localIsolatedPartId, setLocalIsolatedPartId] = useState<string | null>(null);
+  const [localHiddenPartIds, setLocalHiddenPartIds] = useState<string[]>([]);
+  const [detectedParts, setDetectedParts] = useState<DetectedComponentInfo[]>([]);
+  const [localCachedAssetIds, setLocalCachedAssetIds] = useState<Set<string>>(() => new Set());
+  const [downloadingOfflineAsset, setDownloadingOfflineAsset] = useState(false);
+  const [loadRetryKey, setLoadRetryKey] = useState(0);
+  const [webglLost, setWebglLost] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onResize = () => {
+      setViewportSize({ w: window.innerWidth, h: window.innerHeight });
+    };
+    window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onResize);
+    };
+  }, []);
+
+  const isNarrowViewport = viewportSize.w < 1024;
+  const isLandscape = viewportSize.w > viewportSize.h;
+  const isMobile3D =
+    deviceMode === 'mobile' || (deviceMode !== 'desktop' && isNarrowViewport);
+
+  useEffect(() => {
+    emitMobile3DActive('equipment-3d-viewer', isMobile3D);
+    return () => {
+      emitMobile3DActive('equipment-3d-viewer', false);
+    };
+  }, [isMobile3D]);
+
+  useEffect(() => {
+    let active = true;
+    getAllBinary3DAssetIdsLocal()
+      .then((ids) => {
+        if (active) {
+          setLocalCachedAssetIds(new Set(ids));
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [activeAsset?.id]);
+
+  const combinedCachedAssetIds = useMemo(() => {
+    const merged = new Set<string>(localCachedAssetIds);
+    if (offlineCachedIds) {
+      offlineCachedIds.forEach((id) => merged.add(id));
+    }
+    return merged;
+  }, [localCachedAssetIds, offlineCachedIds]);
+
+  const resolvedQuality = useMemo(
+    () =>
+      resolveQualityConfig(
+        qualityPreset,
+        isSoftwareGl,
+        typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+        isMobile3D
+      ),
+    [qualityPreset, isSoftwareGl, isMobile3D]
+  );
 
   // Augmented Reality Capability Detection & States
   const [arCapabilities, setArCapabilities] = useState<ArCapabilityReport | null>(null);
@@ -3420,36 +3777,100 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
     window.addEventListener('pointercancel', onUp);
   };
 
-  const applyCameraPreset = (preset: 'iso' | 'front' | 'top' | 'side') => {
-    if (preset === 'iso') {
-      cameraPresetRef.current = {
-        pos: new THREE.Vector3(5.6, 3.6, 6.0),
-        target: new THREE.Vector3(0.4, 1.0, 0),
-      };
-    } else if (preset === 'front') {
-      cameraPresetRef.current = {
-        pos: new THREE.Vector3(6.8, 2.0, 0.1),
-        target: new THREE.Vector3(0.4, 1.0, 0),
-      };
-    } else if (preset === 'side') {
-      cameraPresetRef.current = {
-        pos: new THREE.Vector3(0.4, 2.1, 7.2),
-        target: new THREE.Vector3(0.4, 1.0, 0),
-      };
-    } else {
-      cameraPresetRef.current = {
-        pos: new THREE.Vector3(0.4, 7.6, 1.2),
-        target: new THREE.Vector3(0.4, 0.8, 0),
-      };
+  const applyCameraPreset = (preset: CameraPresetId | 'side') => {
+    const normalized: CameraPresetId = preset === 'side' ? 'right' : preset;
+    const pose = computeCameraPresetPose(normalized, INITIAL_ORBIT_TARGET, 8.2);
+    cameraPresetRef.current = {
+      pos: new THREE.Vector3(...pose.position),
+      target: new THREE.Vector3(...pose.target),
+    };
+    triggerInvalidate();
+  };
+
+  const centerCamera = () => {
+    const targetId = selectedPart?.componentId || selectedComponentId;
+    if (targetId && focusComponentRef.current) {
+      focusComponentRef.current(targetId);
+      triggerInvalidate();
+      return;
+    }
+    applyCameraPreset('iso');
+  };
+
+  const toggleIsolatePart = (partId: string) => {
+    setLocalIsolatedPartId((prev) => (prev === partId ? null : partId));
+    setLocalHiddenPartIds((prev) => prev.filter((id) => id !== partId));
+    triggerInvalidate();
+  };
+
+  const toggleHidePart = (partId: string) => {
+    if (localIsolatedPartId === partId) {
+      setLocalIsolatedPartId(null);
+    }
+    setLocalHiddenPartIds((prev) =>
+      prev.includes(partId) ? prev.filter((id) => id !== partId) : [...prev, partId]
+    );
+    triggerInvalidate();
+  };
+
+  const showAllParts = () => {
+    setLocalIsolatedPartId(null);
+    setLocalHiddenPartIds([]);
+    triggerInvalidate();
+  };
+
+  const handleDownloadOfflineAsset = async () => {
+    if (!activeAsset || downloadingOfflineAsset) return;
+    setDownloadingOfflineAsset(true);
+    try {
+      let blob: Blob | null = null;
+      if (activeAsset.fileServerUrl) {
+        const res = await fetch(buildAppAssetUrl(activeAsset.fileServerUrl, activeAppId), {
+          credentials: 'include',
+        });
+        if (!res.ok) {
+          throw new Error(`Erro HTTP ${res.status}`);
+        }
+        blob = await res.blob();
+      } else if (activeAsset.fileDataUrl) {
+        const res = await fetch(activeAsset.fileDataUrl);
+        blob = await res.blob();
+      }
+      if (!blob) {
+        throw new Error('Arquivo binário indisponível para gravação offline.');
+      }
+      await saveBinary3DAssetLocal({
+        id: activeAsset.id,
+        fileName: activeAsset.fileName || `${activeAsset.name}.glb`,
+        mimeType: blob.type || 'model/gltf-binary',
+        size: blob.size,
+        blob,
+        savedAt: new Date().toISOString(),
+      });
+      setLocalCachedAssetIds((prev) => {
+        const next = new Set(prev);
+        next.add(activeAsset.id);
+        return next;
+      });
+      onAssetCachedOffline?.(activeAsset.id);
+      onNotify?.(`"${activeAsset.name}" salvo no dispositivo para uso offline.`, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Falha ao salvar modelo offline.';
+      onNotify?.(msg, 'error');
+    } finally {
+      setDownloadingOfflineAsset(false);
     }
   };
 
   const resetAll = () => {
     setExplodeValue(0);
     setSelectedPart(null);
+    setLocalIsolatedPartId(null);
+    setLocalHiddenPartIds([]);
     kinematicsRef.current = { ...INITIAL_KINEMATICS };
     setKinUi({ ...INITIAL_KINEMATICS });
     applyCameraPreset('iso');
+    triggerInvalidate();
   };
 
   const isCustomModel = Boolean(
@@ -3477,12 +3898,55 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
   const transparentBg =
     bgMode === 'ar_camera' || (bgMode === 'photo_bg' && Boolean(photoBgUrl));
 
+  const effectiveHiddenPartIds = useMemo(() => {
+    const set = new Set<string>(localHiddenPartIds);
+    if (componentsMeta) {
+      Object.entries(componentsMeta).forEach(([cid, meta]) => {
+        if (meta?.hidden) set.add(cid);
+      });
+    }
+    return Array.from(set);
+  }, [localHiddenPartIds, componentsMeta]);
+
+  const mobileParts: Mobile3DPartItem[] = useMemo(() => {
+    const hiddenSet = new Set(effectiveHiddenPartIds);
+    return detectedParts.map((part) => {
+      const customMeta = componentsMeta?.[part.componentId];
+      return {
+        id: part.componentId,
+        name: customMeta?.name || part.name,
+        subtitle: customMeta?.functionDesc || part.defaultSpec || undefined,
+        isHidden: hiddenSet.has(part.componentId),
+        isIsolated: localIsolatedPartId === part.componentId,
+      };
+    });
+  }, [detectedParts, componentsMeta, effectiveHiddenPartIds, localIsolatedPartId]);
+
+  const activePartIdForMobile = selectedPart?.componentId || selectedComponentId || null;
+  const selectedDetectedForMobile = useMemo(
+    () => detectedParts.find((d) => d.componentId === activePartIdForMobile) || null,
+    [detectedParts, activePartIdForMobile]
+  );
+  const selectedMetaForMobile =
+    activePartIdForMobile && componentsMeta ? componentsMeta[activePartIdForMobile] || null : null;
+
+  const offlineInfo = useMemo(
+    () => resolveAssetOfflineAvailability(activeAsset, combinedCachedAssetIds),
+    [activeAsset, combinedCachedAssetIds]
+  );
+
   return (
     <div
       ref={viewerContainerRef}
       className={
         isFullscreen3D
-          ? 'fixed inset-0 z-50 w-screen h-screen bg-[#101B2D] select-none'
+          ? `fixed inset-0 z-50 w-screen h-[100dvh] bg-[#101B2D] select-none flex ${
+              isMobile3D && isLandscape ? 'flex-row' : 'flex-col'
+            }`
+          : isMobile3D
+          ? isLandscape
+            ? 'relative w-full h-[78dvh] min-h-[360px] max-h-[680px] rounded-xl overflow-hidden bg-[#101B2D] border border-[#202A36] select-none flex flex-row'
+            : 'relative w-full h-[80dvh] min-h-[460px] max-h-[820px] rounded-xl overflow-hidden bg-[#101B2D] border border-[#202A36] select-none flex flex-col'
           : 'relative w-full h-[500px] sm:h-[560px] rounded-xl overflow-hidden bg-[#101B2D] border border-[#202A36] select-none'
       }
     >
@@ -3551,9 +4015,9 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
       )}
 
       {/* React Three Fiber Interactive 3D Canvas */}
-      <div className="relative z-[1] w-full h-full">
+      <div className="relative z-[1] flex-1 min-w-0 min-h-0 w-full h-full touch-none overscroll-contain">
         <CanvasErrorBoundary
-          resetKey={`${modelType}-${activeAsset?.id || 'default'}`}
+          resetKey={`${modelType}-${activeAsset?.id || 'default'}-${loadRetryKey}`}
           fallback={(retry) => (
             <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center text-white">
               <Layers className="w-8 h-8 text-[#F28C28] mb-3" />
@@ -3566,27 +4030,28 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
               <button
                 type="button"
                 onClick={retry}
-                className="mt-4 min-h-[40px] px-4 py-2 rounded-lg bg-[#F28C28] text-[#101B2D] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                className="mt-4 min-h-[48px] px-4 py-2 rounded-lg bg-[#F28C28] text-[#101B2D] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
               >
-                <RotateCcw className="w-3.5 h-3.5" />
+                <RotateCcw className="w-4 h-4" />
                 Recarregar Cena 3D
               </button>
             </div>
           )}
         >
           <Canvas
-            shadows={!isSoftwareGl}
-            dpr={isSoftwareGl ? 1 : [1, 2]}
+            frameloop="demand"
+            shadows={resolvedQuality.shadows}
+            dpr={resolvedQuality.dpr}
             camera={{ position: [5.6, 3.6, 6.0], fov: 42, near: 0.1, far: 100 }}
             gl={{
               alpha: true,
               preserveDrawingBuffer: true,
-              antialias: !isSoftwareGl,
+              antialias: resolvedQuality.antialias,
               powerPreference: 'high-performance',
               toneMapping: THREE.ACESFilmicToneMapping,
               toneMappingExposure: 1.12,
             }}
-            style={{ background: 'transparent' }}
+            style={{ background: 'transparent', touchAction: 'none' }}
             className={
               draggingImplement
                 ? 'cursor-grabbing'
@@ -3602,7 +4067,7 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
               activeTextureImageUrl={activeTextureImageUrl}
               scene3DImages={effectiveSceneImages}
               selectedSceneImageId={selectedSceneImageId}
-              isSoftwareGl={isSoftwareGl}
+              isSoftwareGl={isSoftwareGl || resolvedQuality.preset === 'low'}
               transparentBg={transparentBg}
               showArFloorGrid={showArFloorGrid}
               arModelScale={arModelScale}
@@ -3628,17 +4093,41 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
               onTransformAnnotationEnd={onUpdateAnnotationTransform}
               raycastBridgeRef={raycastBridgeRef}
               xrayMode={xrayMode}
-              optimizeTextures={optimizeTextures}
+              optimizeTextures={optimizeTextures || resolvedQuality.preset !== 'high'}
               placementAnnotationDraft={placementAnnotationDraft}
               focusComponentRef={focusComponentRef}
               exportGlbRef={exportGlbRef}
-              onComponentsDetected={onComponentsDetected}
+              loadRetryKey={loadRetryKey}
+              isolatedPartId={localIsolatedPartId}
+              hiddenPartIds={effectiveHiddenPartIds}
+              onInvalidateRef={invalidateFnRef}
+              activeAppId={activeAppId}
+              onAssetCachedOffline={(assetId) => {
+                setLocalCachedAssetIds((prev) => {
+                  const next = new Set(prev);
+                  next.add(assetId);
+                  return next;
+                });
+                onAssetCachedOffline?.(assetId);
+              }}
+              onWebglContextChange={setWebglLost}
+              onDoubleTapPart={(componentId) => {
+                if (componentId) {
+                  focusComponentRef.current?.(componentId);
+                  triggerInvalidate();
+                }
+              }}
+              onComponentsDetected={(list) => {
+                setDetectedParts(list);
+                onComponentsDetected?.(list);
+              }}
               onSelectPart={(title, spec, implementKey, _mesh, componentId, detectedMeta) => {
                 setSelectedPart({ title, spec, implementKey, componentId });
                 onPartSelected?.(title, spec);
                 if (componentId) {
                   onSelectComponent?.(componentId, detectedMeta);
                 }
+                triggerInvalidate();
               }}
               onPlaceAnnotationAtPoint={onPlaceAnnotationAtPoint}
               onSelectAnnotation={onSelectAnnotation}
@@ -3670,19 +4159,27 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
               ref={orbitControlsRef}
               makeDefault
               enabled={draggingImplement === null && !draggingAnnotationTransform}
-              enableDamping={!isSoftwareGl}
+              enableDamping={resolvedQuality.preset !== 'low' && !isSoftwareGl}
               dampingFactor={0.07}
               enableZoom
               enableRotate
               enablePan
+              screenSpacePanning
+              touches={{
+                ONE: THREE.TOUCH.ROTATE,
+                TWO: THREE.TOUCH.DOLLY_PAN,
+              }}
               autoRotate={kinUi.autoOrbit}
               autoRotateSpeed={1.6}
-              minDistance={1.6}
-              maxDistance={22}
+              minDistance={1.4}
+              maxDistance={24}
               maxPolarAngle={Math.PI / 2 - 0.04}
               target={INITIAL_ORBIT_TARGET}
               onStart={() => {
                 cameraPresetRef.current = null;
+              }}
+              onChange={() => {
+                triggerInvalidate();
               }}
             />
           </Canvas>
@@ -3778,6 +4275,57 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
         </div>
       )}
 
+      {/* Custom Model Load Error & Retry Banner */}
+      {!loadingCustomModel && customLoadError && (
+        <div className="absolute inset-x-3 top-14 z-25 mx-auto max-w-md rounded-xl bg-[#101B2D]/95 border border-red-500/70 p-4 text-white shadow-xl">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
+            <div className="min-w-0 flex-1">
+              <p className="text-xs font-bold text-red-300">Falha ao carregar modelo 3D</p>
+              <p className="text-xs text-slate-200 mt-1 leading-snug">{customLoadError}</p>
+            </div>
+          </div>
+          <div className="mt-3 flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setCustomLoadError(null);
+                setLoadRetryKey((k) => k + 1);
+              }}
+              className="min-h-[48px] px-4 rounded-xl bg-[#F28C28] text-[#101B2D] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <RotateCcw className="w-4 h-4" />
+              Tentar novamente
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* WebGL Context Lost Recovery Overlay */}
+      {webglLost && (
+        <div className="absolute inset-0 z-30 flex items-center justify-center bg-[#101B2D]/90 p-4 text-center text-white">
+          <div className="max-w-sm rounded-xl bg-[#131E2E] border border-amber-500/60 p-4 space-y-3">
+            <AlertTriangle className="w-7 h-7 text-amber-400 mx-auto" />
+            <p className="text-sm font-bold">Memória gráfica 3D reiniciada</p>
+            <p className="text-xs text-slate-300">
+              O navegador liberou o contexto WebGL em segundo plano. Reduza a qualidade para Média/Baixa se o aparelho aquecer.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setWebglLost(false);
+                setQualityPreset('low');
+                setLoadRetryKey((k) => k + 1);
+              }}
+              className="min-h-[48px] w-full px-4 rounded-xl bg-[#F28C28] text-[#101B2D] text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <RotateCcw className="w-4 h-4" />
+              Recarregar Cena 3D
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Placement Mode Banner when inserting arrows/markers directly on 3D */}
       {placementAnnotationDraft?.active && !(isFullscreen3D && fullscreenHideHud) && (
         <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 rounded-xl bg-emerald-500 text-[#101B2D] px-3.5 py-2 text-xs font-bold shadow-lg flex items-center gap-2 pointer-events-none">
@@ -3786,6 +4334,7 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
         </div>
       )}
 
+      {!isMobile3D && (<>
       {/* Top-Left Minimal Spec & Interaction Mode Badge (hidden in pure 3D fullscreen) */}
       {!(isFullscreen3D && fullscreenHideHud) && (
       <div className="absolute top-3 left-3 z-10 max-w-[74%] space-y-2">
@@ -5732,6 +6281,120 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
         )}
       </div>
       )}
+      </>)}
+
+      {isMobile3D && (
+        <Mobile3DHud
+          modelTitle={`${manufacturer} · ${modelName}`}
+          parts={mobileParts}
+          selectedPartId={activePartIdForMobile}
+          selectedPartMetadata={selectedMetaForMobile}
+          selectedDetectedInfo={selectedDetectedForMobile}
+          isolatedPartId={localIsolatedPartId}
+          hiddenPartIds={effectiveHiddenPartIds}
+          isLandscape={isLandscape}
+          isFullscreen={isFullscreen3D}
+          controlsHidden={mobileControlsHidden}
+          activeTab={mobileActiveTab}
+          onChangeTab={(tab) => setMobileActiveTab(tab)}
+          onToggleControlsHidden={(hidden) => setMobileControlsHidden(hidden)}
+          onToggleFullscreen={() => {
+            if (isFullscreen3D) {
+              exitFullscreen3D();
+            } else {
+              enterFullscreenOnly3D(false);
+            }
+          }}
+          onTakePhoto={() => handleTakePhoto(false)}
+          onRotateLeft={() => {
+            cameraPresetRef.current = null;
+            orbitRotateDeltaRef.current.azimuth += 0.35;
+            triggerInvalidate();
+          }}
+          onRotateRight={() => {
+            cameraPresetRef.current = null;
+            orbitRotateDeltaRef.current.azimuth -= 0.35;
+            triggerInvalidate();
+          }}
+          onZoomIn={() => {
+            cameraPresetRef.current = null;
+            zoomDeltaRef.current = -0.9;
+            triggerInvalidate();
+          }}
+          onZoomOut={() => {
+            cameraPresetRef.current = null;
+            zoomDeltaRef.current = 0.9;
+            triggerInvalidate();
+          }}
+          onApplyPreset={(preset) => applyCameraPreset(preset)}
+          onCenterCamera={centerCamera}
+          onResetAll={resetAll}
+          explodeValue={explodeValue}
+          onChangeExplode={(v) => {
+            updateExplode(v);
+            triggerInvalidate();
+          }}
+          xrayMode={xrayMode}
+          onToggleXray={
+            onToggleXrayExternal
+              ? () => {
+                  onToggleXrayExternal();
+                  triggerInvalidate();
+                }
+              : undefined
+          }
+          onSelectPart={(partId, focus = false) => {
+            const found = detectedParts.find((d) => d.componentId === partId);
+            const customMeta = componentsMeta?.[partId];
+            setSelectedPart({
+              title: customMeta?.name || found?.name || partId,
+              spec: customMeta?.functionDesc || found?.defaultSpec || 'Não cadastrado',
+              componentId: partId,
+            });
+            onSelectComponent?.(partId, found);
+            if (focus) {
+              focusComponentRef.current?.(partId);
+            }
+            triggerInvalidate();
+          }}
+          onToggleIsolatePart={toggleIsolatePart}
+          onToggleHidePart={toggleHidePart}
+          onShowAllParts={showAllParts}
+          onOpenFullInspection={onOpenInspectionForSelected}
+          hasAnimations={!isCustomModel || hasCustomAnimations}
+          animationReasonIfDisabled={
+            isCustomModel && !hasCustomAnimations
+              ? 'Este modelo 3D importado não possui animações embarcadas no arquivo. Utilize Rotação, Zoom ou Inspeção de Peças.'
+              : undefined
+          }
+          isAnimationPlaying={kinUi.autoCycle}
+          onToggleAnimation={() => {
+            applyKinematicsUpdate((p) => ({ ...p, autoCycle: !p.autoCycle }));
+            triggerInvalidate();
+          }}
+          autoOrbit={kinUi.autoOrbit}
+          onToggleAutoOrbit={() => {
+            applyKinematicsUpdate((p) => ({ ...p, autoOrbit: !p.autoOrbit }));
+            triggerInvalidate();
+          }}
+          qualityPreset={qualityPreset}
+          isSoftwareGl={isSoftwareGl}
+          onChangeQualityPreset={(preset) => {
+            setQualityPreset(preset);
+            triggerInvalidate();
+          }}
+          offlineStatus={offlineInfo.availability}
+          offlineLabel={offlineInfo.label}
+          canDownloadOffline={Boolean(
+            activeAsset &&
+              offlineInfo.availability !== 'offline_ready' &&
+              (activeAsset.fileServerUrl || activeAsset.fileDataUrl)
+          )}
+          downloadingOffline={downloadingOfflineAsset}
+          onDownloadOffline={handleDownloadOfflineAsset}
+        />
+      )}
     </div>
   );
 };
+

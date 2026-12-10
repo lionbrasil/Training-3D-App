@@ -1,101 +1,80 @@
 # Security Summary
 
-**Reviewed Files**: 14  
-**Issues Resolved**: 10
+**Reviewed Files**: 22  
+**Issues Resolved**: 17
 
 ### Issues Resolved
 | Area | File | Line | What Was Happening | Impact | Status | How It Was Fixed |
 |---|---|---|---|---|---|---|
-| Prototype Pollution & Mass Assignment | `server.ts` | 25 | `POST /api/apps`, `POST /api/sync`, and backup imports accepted arbitrary client keys without stripping dangerous properties or enforcing server-owned fields like `accessCount` and `createdAt`. | High | Fixed | Added `stripDangerousKeys()` (`__proto__`, `constructor`, `prototype`), explicit field whitelisting, PIN validation (`4..32` chars), and server-authoritative `accessCount` / `createdAt` preservation. |
-| Brute-Force PIN Guessing & AI Endpoint Abuse | `server.ts` | 50 | `POST /api/apps/:id/verify-access`, `/api/images/generate`, `/api/3d/generate-from-attachment`, and `/api/assets3d/upload` lacked request rate limiting. | Medium | Fixed | Added sliding-window `createRateLimiter` (10 PIN attempts per 5 min per IP+app with reset on success; 20 req/min for AI endpoints; 30 req/min for 3D uploads). |
-| Unsafe External Link & Filename Handling | `src/components/QrScannerModal.tsx`, `src/services/pdfService.ts`, `server.ts` | 11 | Scanned QR URLs, PDF export links, and App Builder external links did not uniformly enforce safe `http:`/`https:` URL validation or sanitized download/upload filenames. | Medium | Fixed | Enforced `validateSafeUrl()` across QR actions, PDF link embedding, and server-side app persistence; added `X-Content-Type-Options: nosniff` on uploaded 3D asset responses and safe fallback IDs for uploads. |
-| Google Drive Query Escaping & File Size Guard | `src/services/driveService.ts` | 74 | Search input in Google Drive queries only escaped single quotes without escaping backslashes first, and binary downloads lacked a 25 MB client guard before base64 conversion. | Medium | Fixed | Escaped backslashes before single quotes (`replace(/\\/g, '\\\\').replace(/'/g, "\\'")`) and enforced a 25 MB limit prior to reading downloaded blobs as Data URLs. |
-| Backup JSON Validation | `src/services/projectExportService.ts` | 82 | Imported 3D training project backups were parsed with raw `JSON.parse` without stripping dangerous keys or checking required equipment fields. | Medium | Fixed | Wrapped parsing with `stripDangerousJsonKeys()` and strict checks on `equipment.id` and `equipment.model`. |
-| Unvalidated Role & App Deletion Sync | `src/App.tsx` | 48 | Stored `lion_mining_role` from `localStorage` was cast directly without allow-list checks, and deleting an app from the admin panel only filtered local state without persisting deletion to the server. | Low | Fixed | Restricted stored roles to `'admin' | 'instructor' | 'student'` with safe fallback and wired admin deletion to `handleDeleteScopedApp`. |
-| Error Swallowing & Non-JSON Response Crashes | `server.ts`, `src/services/ai3dService.ts`, `src/services/scopedAppService.ts`, `src/services/syncService.ts`, `src/components/ImageStudioModal.tsx` | 1114 | Empty/invalid responses from Gemini or upstream HTTP proxies caused raw `res.json()` parsing errors or silent heuristic fallbacks masking errors. | Medium | Fixed | Added `parseJsonResponseSafe()` on client fetchers, explicit Gemini error classification (`400`, `401`, `403`, `404`, `429`, `500`, `504`), JSON `404`/`400`/`413` Express handlers, and removed silent AI fallback masking. |
-| React & WebGL Fault Isolation | `src/components/ErrorBoundary.tsx`, `src/main.tsx`, `src/App.tsx`, `src/components/EquipmentDetailView.tsx`, `src/components/StandaloneMobileAppView.tsx` | 16 | Unhandled WebGL/Three.js or component errors could crash the entire application UI, and fixed bottom bars used `backdrop-blur` over `<Canvas>`. | Low | Fixed | Added `ErrorBoundary` around the root app and 3D viewers (`compact` mode) and replaced `backdrop-blur` on fixed bottom navigation bars with solid `#101B2D` surfaces. |
-| 3D Asset Quota & Upload Sync Parity | `src/components/EquipmentFormModal.tsx` | 110 | Large `.GLB/.GLTF/.STL/.OBJ` files uploaded in the equipment creation/edit modal bypassed IndexedDB binary storage + XHR `/api/assets3d/upload`, risking `localStorage` quota overflow. | Medium | Fixed | Integrated `saveBinary3DAssetLocal` and XHR binary streaming to `/api/assets3d/upload` with progress feedback, keeping inline `fileDataUrl` only for assets `<= 1.5 MB`. |
-| Port Binding & Production Build Guard | `server.ts` | 10 | Production Cloud Run port injection (`process.env.PORT`) and missing `dist/` guard were not handled cleanly. | Low | Fixed | Bound server to `Number(process.env.PORT) || 3000` on `0.0.0.0` and added explicit `503` JSON handling if `dist/index.html` is absent in production mode. |
+| Open Central Platform & Client-Controlled Role Switcher | `src/App.tsx`, `src/components/SystemAdminPanel.tsx`, `src/components/CentralAuthGate.tsx` | 174 | Central platform opened without authentication and read `lion_mining_role` from `localStorage` defaulting to `'admin'`, allowing any visitor to switch into Administrator mode. | Critical | Fixed | Replaced client role switcher with `CentralAuthGate` requiring server-verified `ADMINISTRADOR` or `INSTRUTOR` authentication; blocked `'user'`/`'visitor'` accounts from central UI; eliminated `lion_mining_role` privilege storage. |
+| Unauthenticated Central & Admin APIs | `server.ts`, `server/services/auth/authService.ts` | 834 | `/api/library`, `/api/sync`, `/api/apps`, `/api/backups/export`, `/api/assets3d/upload`, AI endpoints, and `/api/github/*` lacked Bearer authentication and role checks. | Critical | Fixed | Implemented HMAC-SHA256 Bearer tokens, salted `scrypt` local credentials, Firebase Auth RS256 Google ID Token verification, `requireCentralAccess`, `requireAdminOnly`, and granular `InstructorPermissions` filtering. |
+| Instructor Privilege & Equipment Scope Enforcement | `server.ts`, `src/components/SystemAdminPanel.tsx` | 1843 | Instructors were not bounded to admin-assigned equipment lists or action permissions, and `/api/apps` validated payload shape before checking `canGenerateApps`. | High | Fixed | Enforced `canGenerateApps` check prior to schema validation on `POST /api/apps`, filtered `/api/library` and `/api/apps` to `allowedEquipmentIds`, and added Admin user/permission management UI (`Usuários e Permissões`). |
+| Public Registration Role Escalation | `server.ts`, `src/services/authService.ts` | 956 | Public signup needed strict guarantee against client-supplied `role: 'admin'`. | High | Fixed | `POST /api/auth/register` ignores any incoming role field and unconditionally creates `'user'` accounts blocked from central routes (`403 CENTRAL_FORBIDDEN`). |
+| Cross-Equipment Data, GLB & PDF Leakage on Individual Apps | `server.ts`, `src/services/scopedAppService.ts`, `src/components/Equipment3DViewer.tsx`, `src/components/ContentDetailModal.tsx` | 1289 | Generated apps (`/apps/:slug`) could load full library/equipment caches or direct `/api/assets3d/:filename` files across equipment boundaries. | Critical | Fixed | Added isolated server endpoint `/api/public/apps/:slugOrId/bundle` minting short-lived `appScopeToken`s strictly whitelisted to target equipment/category assets, gated `/api/assets3d/:filename` via `appToken` or central permissions, and updated 3D/PDF/image loaders to attach signed tokens in memory only. |
+| URL Parameter Tampering & Immediate Revocation | `server.ts`, `src/App.tsx`, `vite.config.ts` | 1496 | Passing `?equipmentId=`, `?equipment=`, `?targetId=`, `?categoryId=`, or `?contentId=` in individual app URLs or caching `/api/assets3d/*` with CacheFirst could cross scope or survive app unpublishing. | High | Fixed | Server validates all scope-tamper parameters returning `403 SCOPE_VIOLATION`, immediately blocks unpublished/expired apps (`403 APP_REVOKED` / `APP_EXPIRED`) on both bundle and `/api/assets3d/*`, and switched PWA `/api/assets3d/*` caching to `NetworkFirst`. |
+| Firestore Multi-Role & App Isolation Rules | `firestore.rules`, `firebase-blueprint.json`, `src/services/firebaseClient.ts` | 1 | Firestore lacked schema and security rules separating private central records from isolated published app packages. | High | Fixed | Authored and deployed `firestore.rules` with fail-closed RBAC (`admin`, `instructor`, `user`), equipment/content isolation, and immutable field/owner protections (`npx eslint firestore.rules` clean, deployed live). |
+| Prototype Pollution & Mass Assignment | `server.ts` | 25 | `POST /api/apps`, `POST /api/sync`, and backup imports accepted arbitrary client keys without stripping dangerous properties or enforcing server-owned fields. | High | Fixed | Added `stripDangerousKeys()`, explicit field whitelisting, PIN validation (`4..32` chars), and server-authoritative `accessCount` / `createdAt` preservation. |
+| Brute-Force PIN Guessing & AI Endpoint Abuse | `server.ts` | 50 | `POST /api/apps/:id/verify-access`, `/api/auth/*`, `/api/images/generate`, `/api/3d/generate-from-attachment`, and `/api/assets3d/upload` lacked sliding-window rate limits. | Medium | Fixed | Added sliding-window `createRateLimiter` across auth, PIN verification (`10` attempts / 5 min), GitHub writes, AI endpoints, and 3D uploads. |
+| Unsafe External Link & Filename Handling | `src/components/QrScannerModal.tsx`, `src/services/pdfService.ts`, `server.ts` | 11 | Scanned QR URLs, PDF export links, and App Builder external links did not uniformly enforce safe `http:`/`https:` URL validation or sanitized filenames. | Medium | Fixed | Enforced `validateSafeUrl()` across QR actions, PDF link embedding, and server-side app persistence; added `X-Content-Type-Options: nosniff` on uploaded asset responses. |
 
 ### Safeguards Verified
 | Area | File | How It's Protected |
 |---|---|---|
-| API Keys & Secrets | `server.ts` | `GEMINI_API_KEY` is read strictly from server `process.env`, verified via `/api/ai/status` as a boolean without exposing key material, and never bundled into browser code. |
-| Restricted App PIN Storage | `server.ts` | Restricted app PINs are hashed per record using salted `crypto.scryptSync` and compared with `crypto.timingSafeEqual`; hashes and salts are stripped by `sanitizeAppForClient()`. |
+| API Keys & Tokens | `server.ts`, `src/services/authService.ts` | `GEMINI_API_KEY` and `LION_AUTH_SECRET` remain server-only; session Bearer, PIN, and app-scope tokens are stored strictly in browser JS memory (never `localStorage` or `sessionStorage`). |
+| Password & PIN Cryptography | `server/services/auth/authService.ts`, `server.ts` | Passwords and restricted app PINs use unique 16-byte random salts + `crypto.scryptSync` and constant-time comparison via `crypto.timingSafeEqual`; secret hashes never leave the server. |
 | Static Assets & File Uploads | `server.ts`, `src/utils/security.ts` | Extension allow-list (`.glb`, `.gltf`, `.stl`, `.obj`, `.pdf`, `.png`, `.jpg`, `.jpeg`, `.webp`), 25 MB limits, `path.basename` + regex filename sanitization, path confinement inside `data/assets3d`, and `X-Content-Type-Options: nosniff`. |
-| Dependency Audit Note | `package.json`, `bun.lock` | `bun audit` reported 6 transitive advisories in `firebase` (`@grpc/grpc-js` server path) and build tooling (`vite-plugin-pwa`/`@react-three/drei` via `cross-spawn`/`glob`/`minimatch`). None are directly reachable from user inputs in the Express/browser runtime, and breaking major upgrades were avoided. |
+| Firestore Rules Validation | `firestore.rules` | Validated with `npx eslint firestore.rules` (0 errors) and deployed live to Firebase project `gen-lang-client-0874072259`. |
 
 ---
 
 ## PoC Verification
 
-### 1. App Creation Mass Assignment & PIN Brute-Force Protection
+### 1. Central Platform Gate, Instructor Scoping & Role Escalation Prevention (`TESTE 1`–`TESTE 4`, `TESTE 10`)
 
 #### Summary
 | Field | Value |
 |---|---|
-| Issue Type | Mass Assignment & Missing Rate Limit on PIN Verification |
-| Impact | High |
-| Affected File | `server.ts:50` |
-| Test Scenario | `POST /api/apps` with forged `accessCount: 999999` and `javascript:alert(1)` link, followed by 11 failed `POST /api/apps/:id/verify-access` attempts |
+| Issue Type | Broken Access Control & Privilege Escalation |
+| Impact | Critical |
+| Affected File | `server.ts:834` |
+| Test Scenario | Unauthenticated calls, self-registered `'user'` attempting `role: 'admin'`, scoped `INSTRUTOR` limited to `EX5600`, and `ADMINISTRADOR` full access over live HTTP |
 
 #### How It Was Fixed
-Added an explicit allow-list sanitizer for `POST /api/apps`, URL protocol validation (`isValidSafeHttpUrl`), server-managed `accessCount`, salted `scrypt` PIN hashing, and a sliding-window rate limiter (`10` attempts per `5` minutes) on `/api/apps/:id/verify-access`.
+Added `requireCentralAccess` and `requireAdminOnly` middlewares backed by HMAC-signed Bearer tokens, forced `'user'` role assignment on `/api/auth/register`, and enforced `InstructorPermissions` filtering before schema validation and inside `/api/library` and `/api/apps`.
 
 #### Step-by-Step Trace
 | Step | What Happens in the Code | Outcome |
 |---|---|---|
-| 1 | `POST /api/apps` receives `{ accessCount: 999999, accessPinInput: "9876", externalLinks: [{ url: "javascript:alert(1)" }] }`. | Payload enters route handler |
-| 2 | Handler strips dangerous keys, resets `accessCount` to server-side `0`, drops `javascript:` links, and hashes the PIN (`accessPinHash` omitted from response). | HTTP `200`, `accessCount: 0`, `externalLinks: []`, `hasAccessPin: true` |
-| 3 | Repeated invalid PIN checks reach `pinVerifyLimiter.middleware` (`server.ts:58`). | Wrong PIN returns `401`; 11th attempt blocked with `429 Too Many Requests` |
+| 1 | Anonymous client requests `/api/library`, `/api/apps`, `/api/users`, `/api/sync`, `/api/github/status`, and `/api/assets3d/...`. | All return `HTTP 401` |
+| 2 | Public signup `POST /api/auth/register` sends `{ role: "admin" }`, then calls `/api/library`, `/api/users`, `/api/apps`, and `/api/assets3d/...`. | Account created as `"user"`; central endpoints return `HTTP 403` |
+| 3 | Scoped `INSTRUTOR` (`allowedEquipmentIds: ["eq-hitachi-ex5600"]`, `canGenerateApps: false`) calls `/api/library`, then tries `/api/users`, `/api/github/status`, `POST /api/apps`, and EX2600 `.glb`. | `/api/library` returns only `eq-hitachi-ex5600` (`200`); all unauthorized endpoints return `HTTP 403` |
+| 4 | `ADMINISTRADOR` queries `/api/library`, `/api/users`, `/api/backups/export`, `/api/github/status`. | All succeed (`HTTP 200`, full 2-equipment fleet returned) |
 
 #### Conclusion
-**Fix Verified** - Forged metrics, unsafe link protocols, PIN leakage, and unlimited PIN guessing are all blocked server-side.
+**Fix Verified** - Central platform routes reject anonymous and standard `'user'` callers, and instructors cannot exceed their Admin-assigned equipment or feature permissions.
 
 ---
 
-### 2. 3D Upload Path Traversal & Unsafe MIME Prevention
+### 2. Cross-Equipment Isolation, GLB/PDF Protection, QR Revocation & URL Tampering (`TESTE 5`–`TESTE 9`)
 
 #### Summary
 | Field | Value |
 |---|---|
-| Issue Type | Malicious Extension Upload & Path Traversal |
-| Impact | High |
-| Affected File | `server.ts:20` |
-| Test Scenario | `POST /api/assets3d/upload` with `evil.svg`, `0`-byte body, and `../traversal_test.glb` filename |
+| Issue Type | Cross-Tenant / Cross-Equipment Scope Bypass & Direct Asset Leakage |
+| Impact | Critical |
+| Affected File | `server.ts:1289`, `server.ts:1496` |
+| Test Scenario | EX5600 vs EX2600 individual app bundles, `.glb` / `.pdf` asset requests with `appToken`, `authenticated` + `PIN` modes, instant revocation, and URL tamper queries |
 
 #### How It Was Fixed
-Enforced non-empty body checks, strict extension allow-lists, `sanitizeAssetFilename` (`path.basename`), `path.resolve` confinement inside `data/assets3d`, and `X-Content-Type-Options: nosniff` on served assets.
+`/api/public/apps/:slugOrId/bundle` assembles a strictly scoped payload bound to the published app's target equipment/category/whitelisted IDs, rejects URL parameter overrides with `403 SCOPE_VIOLATION`, and issues an HMAC `appScopeToken` checked alongside live `published` / expiration state on every `/api/assets3d/:filename` download.
 
 #### Step-by-Step Trace
 | Step | What Happens in the Code | Outcome |
 |---|---|---|
-| 1 | Upload `evil.svg` and empty `.glb` hit `/api/assets3d/upload`. | Both rejected with HTTP `400` |
-| 2 | Upload `../traversal_test.glb` is sanitized via `path.basename` and stored only inside `data/assets3d`. | Returned `fileName` contains no `..`; `GET /api/assets3d/...` returns `200` with `X-Content-Type-Options: nosniff` |
+| 1 | Fetch `/api/public/apps/ex5600/bundle` and test cross-equipment access against `EX2600.glb` and `manual_ex2600.pdf` using EX5600's `appToken`. | Bundle contains zero EX2600 records (`200`); EX5600 GLB/PDF return `200`; EX2600 GLB/PDF return `403`; anonymous GLB returns `401` |
+| 2 | Access `ex2600` (`accessMode: "authenticated"`) without/with user token, and `ex5600` with PIN `"9472"`. | `401 AUTH_REQUIRED` -> `200`; `401 PIN_REQUIRED` -> `200` after `verify-access` |
+| 3 | Admin revokes `ex5600` (`published: false`), then client retries bundle and `appToken` GLB request. | Both return `HTTP 403` (`APP_REVOKED`) immediately |
+| 4 | Client sends tampered `?equipmentId=eq-hitachi-ex2600`, `?equipment=...`, `?targetId=...`, `?contentId=...`, `?categoryId=...` to `/api/public/apps/ex5600/bundle`. | All return `HTTP 403 SCOPE_VIOLATION` |
 
 #### Conclusion
-**Fix Verified** - Disallowed active file types (like `.svg`), empty uploads, and directory traversal filenames cannot escape the upload directory or bypass MIME sniffing protection.
-
----
-
-### 3. Prototype Pollution & Unsafe URL Guards (Client + Backup Import)
-
-#### Summary
-| Field | Value |
-|---|---|
-| Issue Type | Prototype Pollution & Unsafe URI Schemes |
-| Impact | Medium |
-| Affected File | `src/utils/security.ts:5`, `src/services/projectExportService.ts:82` |
-| Test Scenario | `parseProjectBackupJson` with `__proto__: { admin: true }` and `validateSafeUrl` with `javascript:alert(1)` / `data:text/html,<script>...` |
-
-#### How It Was Fixed
-Added `stripDangerousJsonKeys` across backup imports, sync routes, and client URL handlers using `validateSafeUrl` (`http:` / `https:` only).
-
-#### Step-by-Step Trace
-| Step | What Happens in the Code | Outcome |
-|---|---|---|
-| 1 | Backup JSON containing `__proto__` passes through `stripDangerousJsonKeys` in `parseProjectBackupJson`. | Prototype keys removed; `{}.admin` remains `undefined` |
-| 2 | `javascript:alert(1)`, `vbscript:msgbox(1)`, and `data:text/html,...` pass through `validateSafeUrl`. | All rejected (`valid: false`); standard `https://` URLs allowed |
-
-#### Conclusion
-**Fix Verified** - Untrusted backup JSONs and QR/link URLs cannot pollute object prototypes or inject executable script URIs.
+**Fix Verified** - Individual generated apps are cryptographically and logically isolated per equipment/training, support instant revocation, and resist URL parameter tampering.

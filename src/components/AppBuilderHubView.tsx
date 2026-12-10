@@ -52,6 +52,7 @@ import {
   buildAppExclusiveUrl,
   buildDefaultEquipmentDataSelection,
   createScopedAppPackage,
+  generatePublicationCode,
   slugifyAppName,
 } from '../services/scopedAppService';
 import { generateQrCodeSvg } from '../services/qrService';
@@ -150,11 +151,10 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
   const [allowedRoles, setAllowedRoles] = useState<Array<UserRole | 'visitor'>>([
     'admin',
     'instructor',
+    'user',
     'student',
     'visitor',
   ]);
-  const [accessPinInput, setAccessPinInput] = useState('');
-  const [clearPin, setClearPin] = useState(false);
   const [expiresAt, setExpiresAt] = useState('');
   const [published, setPublished] = useState(true);
   const [savingApp, setSavingApp] = useState(false);
@@ -242,9 +242,7 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
     setEnabledSections(ALL_APP_SECTIONS);
     setExternalLinks([]);
     setAccessMode('public');
-    setAllowedRoles(['admin', 'instructor', 'student', 'visitor']);
-    setAccessPinInput('');
-    setClearPin(false);
+    setAllowedRoles(['admin', 'instructor', 'user', 'student', 'visitor']);
     setExpiresAt('');
     setPublished(true);
   };
@@ -269,14 +267,12 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
       pkg.enabledSections?.length ? pkg.enabledSections : ALL_APP_SECTIONS
     );
     setExternalLinks(pkg.externalLinks || []);
-    setAccessMode(pkg.accessMode || 'public');
+    setAccessMode((pkg.accessMode as string) === 'restricted' ? 'public' : pkg.accessMode || 'public');
     setAllowedRoles(
       pkg.allowedRoles?.length
         ? pkg.allowedRoles
-        : ['admin', 'instructor', 'student', 'visitor']
+        : ['admin', 'instructor', 'user', 'student', 'visitor']
     );
-    setAccessPinInput('');
-    setClearPin(false);
     setExpiresAt(pkg.expiresAt || '');
     setPublished(pkg.published);
     setSection('create');
@@ -341,6 +337,12 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
 
     return createScopedAppPackage({
       existingId: existing?.id,
+      publicationCode:
+        existing?.publicationCode ||
+        generatePublicationCode(
+          scopeType === 'equipment' ? targetEquipment?.model || targetLabel : targetLabel,
+          savedApps.length + 1
+        ),
       slug: slugifyAppName(slug || shortName || appName),
       scopeType,
       targetId,
@@ -365,10 +367,6 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
       published,
       accessMode,
       allowedRoles,
-      hasAccessPin: clearPin
-        ? false
-        : Boolean(accessPinInput.trim() || existing?.hasAccessPin),
-      accessPinInput: accessPinInput.trim() || undefined,
       expiresAt: expiresAt.trim() || undefined,
       accessCount: existing?.accessCount || 0,
       lastAccessedAt: existing?.lastAccessedAt,
@@ -383,18 +381,26 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
       return;
     }
     setSavingApp(true);
-    const pkg = await buildPackageFromForm(Boolean(editingAppId));
-    setSavingApp(false);
-    if (!pkg) return;
+    try {
+      const pkg = await buildPackageFromForm(Boolean(editingAppId));
+      if (!pkg) return;
 
-    await onSaveApp(pkg);
-    onNotify(
-      editingAppId
-        ? `Aplicativo "${pkg.appName}" atualizado (v${pkg.version})!`
-        : `Aplicativo "${pkg.appName}" gerado com QR Code e link exclusivo!`,
-      'success'
-    );
-    setSection('apps');
+      await onSaveApp(pkg);
+      onNotify(
+        editingAppId
+          ? `Aplicativo "${pkg.appName}" atualizado (v${pkg.version})!`
+          : `Aplicativo "${pkg.appName}" gerado com QR Code e link exclusivo!`,
+        'success'
+      );
+      setSection('apps');
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Erro ao salvar aplicativo no servidor.',
+        'error'
+      );
+    } finally {
+      setSavingApp(false);
+    }
   };
 
   const handlePreviewDraft = async () => {
@@ -405,7 +411,7 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
 
   const handleSyncAppContents = async (pkg: ScopedAppPackage) => {
     const discovery = autoDiscoverAppResources({
-      pkg: { ...pkg, selectedContentIds: [] },
+      pkg: { ...pkg, selectedContentIds: undefined },
       equipmentList,
       categories,
       contents,
@@ -546,7 +552,7 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
   const syncStatusByApp = useMemo(() => {
     return savedApps.map((pkg) => {
       const allMatched = autoDiscoverAppResources({
-        pkg: { ...pkg, selectedContentIds: [] },
+        pkg: { ...pkg, selectedContentIds: undefined },
         equipmentList,
         categories,
         contents,
@@ -704,7 +710,7 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
               className="min-h-[44px] px-4 py-2 rounded-xl bg-[#F28C28] hover:bg-[#e07d1d] text-[#101B2D] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Smartphone className="w-4 h-4" />
-              Abrir Protótipo {ex1200App.shortName}
+              Abrir App {ex1200App.shortName}
             </button>
           )}
           {section !== 'create' && canManageApps && (
@@ -795,6 +801,7 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
                       <div className="min-w-0 flex-1">
                         <h3 className="font-display font-bold text-sm truncate">{pkg.appName}</h3>
                         <p className="text-[11px] font-mono text-slate-500 dark:text-[#9FB0C7] truncate">
+                          {pkg.publicationCode ? `${pkg.publicationCode} · ` : ''}
                           /apps/{pkg.slug} · v{pkg.version} · {pkg.accessCount || 0} acesso(s)
                         </p>
                       </div>
@@ -1214,9 +1221,9 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   {[
-                    { id: 'public', label: 'Público (Acesso livre)' },
+                    { id: 'public', label: 'Público (Visitante & QR)' },
+                    { id: 'authenticated', label: 'Autenticado (Login Google)' },
                     { id: 'private', label: 'Privado (Perfis selecionados)' },
-                    { id: 'restricted', label: 'Restrito (PIN ou Expiração)' },
                   ].map((m) => (
                     <button
                       key={m.id}
@@ -1238,7 +1245,7 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
                     <div>
                       <span className="text-xs font-bold block mb-1.5">Perfis Autorizados</span>
                       <div className="flex flex-wrap gap-2">
-                        {(['admin', 'instructor', 'student', 'visitor'] as const).map((r) => (
+                        {(['admin', 'instructor', 'user', 'student', 'visitor'] as const).map((r) => (
                           <label
                             key={r}
                             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-[#1B2738] text-xs cursor-pointer"
@@ -1255,48 +1262,21 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
                               }
                               className="accent-[#F28C28]"
                             />
-                            {r}
+                            {r === 'user' ? 'Usuário' : r === 'admin' ? 'Administrador' : r === 'instructor' ? 'Instrutor' : r}
                           </label>
                         ))}
                       </div>
                     </div>
-                    <div className="space-y-2">
-                      <div>
-                        <label className="text-xs font-bold block mb-1">
-                          PIN de Proteção (Opcional)
-                        </label>
-                        <input
-                          type="password"
-                          value={accessPinInput}
-                          onChange={(e) => {
-                            setAccessPinInput(e.target.value);
-                            setClearPin(false);
-                          }}
-                          placeholder="Novo PIN de 4-8 dígitos"
-                          className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-[#2A394E] bg-slate-50 dark:bg-[#1B2738] text-xs"
-                        />
-                        {editingAppId && (
-                          <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-500 mt-1 cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={clearPin}
-                              onChange={(e) => setClearPin(e.target.checked)}
-                            />
-                            Remover PIN existente
-                          </label>
-                        )}
-                      </div>
-                      <div>
-                        <label className="text-xs font-bold block mb-1">
-                          Data de Expiração do Link (Opcional)
-                        </label>
-                        <input
-                          type="date"
-                          value={expiresAt}
-                          onChange={(e) => setExpiresAt(e.target.value)}
-                          className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-[#2A394E] bg-slate-50 dark:bg-[#1B2738] text-xs"
-                        />
-                      </div>
+                    <div>
+                      <label className="text-xs font-bold block mb-1">
+                        Data de Expiração do Link (Opcional)
+                      </label>
+                      <input
+                        type="date"
+                        value={expiresAt}
+                        onChange={(e) => setExpiresAt(e.target.value)}
+                        className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-[#2A394E] bg-slate-50 dark:bg-[#1B2738] text-xs"
+                      />
                     </div>
                   </div>
                 )}
@@ -1477,13 +1457,13 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
                         {new Date(pkg.createdAt).toLocaleDateString('pt-BR')}
                       </p>
                       <p className="text-[11px] font-mono text-slate-500 dark:text-[#9FB0C7]">
-                        v{pkg.version} · {pkg.accessCount || 0} acessos ·{' '}
+                        {pkg.publicationCode ? `${pkg.publicationCode} · ` : ''}v{pkg.version} ·{' '}
+                        {pkg.accessCount || 0} acessos ·{' '}
                         {pkg.accessMode === 'public'
-                          ? 'Público'
-                          : pkg.accessMode === 'private'
-                          ? 'Privado'
-                          : 'Restrito'}
-                        {pkg.hasAccessPin ? ' (PIN)' : ''}
+                          ? 'QR Aberto'
+                          : pkg.accessMode === 'authenticated'
+                          ? 'Autenticado'
+                          : 'Privado'}
                       </p>
                     </div>
                     {pkg.qrCodeImage && (

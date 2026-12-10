@@ -28,6 +28,7 @@ import {
   RestoredStoreData,
   syncWithGitHubServer,
 } from '../services/githubService';
+import { buildAuthHeaders } from '../services/authService';
 
 interface GitHubPersistencePanelProps {
   actorName: string;
@@ -311,14 +312,34 @@ export const GitHubPersistencePanel: React.FC<GitHubPersistencePanelProps> = ({
             {busyAction === 'sync' ? 'Sincronizando...' : 'Sincronizar com GitHub'}
           </button>
 
-          <a
-            href="/api/backups/export"
-            download
-            className="min-h-[42px] px-3.5 py-2 rounded-lg border border-slate-300 dark:border-[#2A394E] bg-white dark:bg-[#131E2E] hover:border-[#F28C28] text-[#101B2D] dark:text-[#E9EDF2] text-xs font-semibold inline-flex items-center gap-1.5 ml-auto"
+          <button
+            type="button"
+            disabled={busyAction !== null}
+            onClick={async () => {
+              try {
+                const res = await fetch('/api/backups/export', { headers: buildAuthHeaders() });
+                if (!res.ok) {
+                  throw new Error(`Acesso negado ao exportar backup (HTTP ${res.status})`);
+                }
+                const blob = await res.blob();
+                const url = URL.createObjectURL(blob);
+                const link = document.createElement('a');
+                link.href = url;
+                link.download = `lion-mining-backup-${new Date().toISOString().slice(0, 10)}.json`;
+                document.body.appendChild(link);
+                link.click();
+                document.body.removeChild(link);
+                URL.revokeObjectURL(url);
+                onNotify('Backup JSON exportado com segurança.', 'success');
+              } catch (err) {
+                onNotify(err instanceof Error ? err.message : 'Erro ao exportar backup JSON.', 'error');
+              }
+            }}
+            className="min-h-[42px] px-3.5 py-2 rounded-lg border border-slate-300 dark:border-[#2A394E] bg-white dark:bg-[#131E2E] hover:border-[#F28C28] text-[#101B2D] dark:text-[#E9EDF2] text-xs font-semibold inline-flex items-center gap-1.5 ml-auto cursor-pointer"
           >
             <Download className="w-4 h-4 text-[#F28C28]" />
             Exportar Backup JSON
-          </a>
+          </button>
         </div>
       </section>
 

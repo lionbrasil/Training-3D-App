@@ -48,16 +48,27 @@ export function validateBranchName(value: string): string {
   return trimmed;
 }
 
+const ALLOWED_REPO_ROOT_PREFIXES = [
+  'data',
+  'database',
+  'equipamentos',
+  'treinamentos',
+  'documentos',
+] as const;
+
 export function normalizeRepoFilePath(rawPath: string): string {
   const cleaned = String(rawPath || '')
     .replace(/\\/g, '/')
     .replace(/^\/+|\/+$/g, '')
     .trim();
+  const matchesAllowedPrefix = ALLOWED_REPO_ROOT_PREFIXES.some(
+    (prefix) => cleaned === prefix || cleaned.startsWith(`${prefix}/`)
+  );
   if (
     !cleaned ||
     cleaned.includes('..') ||
     cleaned.includes('\0') ||
-    (cleaned !== 'data' && !cleaned.startsWith('data/')) ||
+    !matchesAllowedPrefix ||
     !/^[A-Za-z0-9_./-]+$/.test(cleaned)
   ) {
     throw new GitHubStorageError(`Caminho de arquivo GitHub inválido: ${rawPath}`, {
@@ -378,32 +389,34 @@ export class GitHubApiClient {
     return { commitSha: data?.commit?.sha || '' };
   }
 
-  public async listCommits(options: {
-    path?: string;
-    branch?: string;
-    perPage?: number;
-  } = {}): Promise<GitHubCommitSummary[]> {
-    const safeBranch = validateBranchName(options.branch || this.branch);
-    const perPage = Math.min(50, Math.max(1, options.perPage ?? 20));
-    const params = new URLSearchParams({
-      sha: safeBranch,
-      per_page: String(perPage),
-    });
-    if (options.path) {
-      params.set('path', normalizeRepoFilePath(options.path));
-    }
+  public async listDirectory(
+    rawPath: string,
+    branch = this.branch
+  ): Promise<
+    Array<{
+      name: string;
+      path: string;
+      sha: string;
+      size: number;
+      type: 'file' | 'dir';
+      htmlUrl?: string;
+    }>
+  > {
+    const cleanPath = normalizeRepoFilePath(rawPath);
+    const safeBranch = validateBranchName(branch);
+    const encodedPath = this.encodeRepoPath(cleanPath);
 
     const { status, data } = await this.requestJson<
       Array<{
+        name?: string;
+        path?: string;
         sha?: string;
+        size?: number;
+        type?: string;
         html_url?: string;
-        commit?: {
-          message?: string;
-          author?: { name?: string; date?: string };
-        };
       }>
     >(
-      `/repos/${encodeURIComponent(this.owner)}/${encodeURIComponent(this.repo)}/commits?${params.toString()}`,
+      `/repos/${encodeURIComponent(this.owner)}/${encodeURIComponent(this.repo)}/contents/${encodedPath}?ref=${encodeURIComponent(safeBranch)}`,
       { allowNotFound: true }
     );
 
@@ -411,12 +424,73 @@ export class GitHubApiClient {
       return [];
     }
 
-    return data.map((item) => ({
-      sha: String(item.sha || ''),
-      message: String(item.commit?.message || ''),
-      authorName: String(item.commit?.author?.name || 'GitHub'),
-      date: String(item.commit?.author?.date || ''),
-      htmlUrl: item.html_url,
+    return data.map((entry) => ({
+      name: String(entry.name || ''),
+      path: String(entry.path || ''),
+      sha: String(entry.sha || ''),
+      size: Number(entry.size || 0),
+      type: entry.type === 'dir' ? 'dir' : 'file',
+      htmlUrl: entry.html_url,
     }));
+  }
+
+  public async listCommits(options: {
+    path?: string;
+    branch?: string;
+    perPage?: number;
+    maxPages?: number;
+  } = {}): Promise<GitHubCommitSummary[]> {
+    const safeBranch = validateBranchName(options.branch || this.branch);
+    const targetLimit = Math.min(200, Math.max(1, options.perPage ?? 20));
+    const perPage = Math.min(100, targetLimit);
+    const maxPages = Math.min(5, Math.max(1, options.maxPages ?? Math.ceil(targetLimit / perPage)));
+    const safeFilterPath = options.path ? normalizeRepoFilePath(options.path) : undefined;
+
+    const all: GitHubCommitSummary[] = [];
+    for (let page = 1; page <= maxPages && all.length < targetLimit; page++) {
+      const params = new URLSearchParams({
+        sha: safeBranch,
+        per_page: String(perPage),
+        page: String(page),
+      });
+      if (safeFilterPath) {
+        params.set('path', safeFilterPath);
+      }
+
+      const { status, data } = await this.requestJson<
+        Array<{
+          sha?: string;
+          html_url?: string;
+          commit?: {
+            message?: string;
+            author?: { name?: string; date?: string };
+          };
+        }>
+      >(
+        `/repos/${encodeURIComponent(this.owner)}/${encodeURIComponent(this.repo)}/commits?${params.toString()}`,
+        { allowNotFound: true }
+      );
+
+      if (status === 404 || !Array.isArray(data) || data.length === 0) {
+        break;
+      }
+
+      for (const item of data) {
+        all.push({
+          sha: String(item.sha || ''),
+          message: String(item.commit?.message || ''),
+          authorName: String(item.commit?.author?.name || 'GitHub'),
+          date: String(item.commit?.author?.date || ''),
+          htmlUrl: item.html_url,
+        });
+        if (all.length >= targetLimit) break;
+      }
+
+      if (data.length < perPage) {
+        break;
+      }
+    }
+
+    return all;
   }
 }

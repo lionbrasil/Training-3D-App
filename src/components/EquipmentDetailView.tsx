@@ -52,9 +52,11 @@ import {
   Model3DAttachedImage,
   Scene3DImageItem,
   Scene3DImagePlacement,
+  ScopedAppPackage,
   ScopedEquipmentDataSelection,
   TrainingContent,
   TrainingWorkspaceMode,
+  UserRole,
 } from '../types/mining';
 import {
   Equipment3DViewer,
@@ -84,14 +86,17 @@ import {
 import { DEFAULT_INTERACTION_SETTINGS } from '../services/handTrackingService';
 import {
   deleteBinary3DAssetLocal,
+  getAllBinary3DAssetIdsLocal,
   saveBinary3DAssetLocal,
 } from '../db/indexedDb';
+import { resolveAssetOfflineAvailability } from '../utils/mobile3dUtils';
 import {
   createEmptyTrainingProject,
   exportTrainingProjectBackupJson,
   generateTrainingProjectPdfReport,
   parseProjectBackupJson,
 } from '../services/projectExportService';
+import { buildAppAssetUrl, getAuthBearerToken } from '../services/authService';
 
 interface EquipmentDetailViewProps {
   equipment: EquipmentModel;
@@ -101,9 +106,11 @@ interface EquipmentDetailViewProps {
   canEditContent?: boolean;
   canHideContent?: boolean;
   canGenerateApp?: boolean;
-  userRole?: 'admin' | 'instructor' | 'student';
+  userRole?: UserRole;
   actorName?: string;
+  deviceMode?: 'auto' | 'mobile' | 'desktop';
   scopedEquipmentData?: ScopedEquipmentDataSelection;
+  scopedApps?: ScopedAppPackage[];
   onEditEquipment?: (equipment: EquipmentModel) => void;
   onUpdateEquipment?: (equipment: EquipmentModel, auditAction?: string) => Promise<void> | void;
   onQuickEditContent?: (content: TrainingContent) => void;
@@ -145,11 +152,16 @@ function upload3DBinaryWithProgress(
   return new Promise((resolve) => {
     try {
       const xhr = new XMLHttpRequest();
+      xhr.withCredentials = true;
       xhr.open(
         'POST',
         `/api/assets3d/upload?filename=${encodeURIComponent(file.name)}`,
         true
       );
+      const token = getAuthBearerToken();
+      if (token) {
+        xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      }
       xhr.setRequestHeader('Content-Type', 'application/octet-stream');
       xhr.setRequestHeader('x-asset-id', assetId);
       xhr.setRequestHeader('x-file-name', encodeURIComponent(file.name));
@@ -192,6 +204,8 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
   userRole,
   actorName = 'Usuário',
   scopedEquipmentData,
+  scopedApps,
+  deviceMode = 'auto',
   onEditEquipment,
   onUpdateEquipment,
   onQuickEditContent,
@@ -210,6 +224,7 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
   onToggleFavorite,
 }) => {
   const viewerRef = useRef<Equipment3DViewerHandle | null>(null);
+  const [offline3DCachedIds, setOffline3DCachedIds] = useState<Set<string>>(() => new Set());
   const [filterTab, setFilterTab] = useState<'all' | 'manuals' | 'videos' | 'diag' | 'hidraulica'>('all');
   const [viewMode, setViewMode] = useState<'3d' | 'photo'>('3d');
   const [selected3DHint, setSelected3DHint] = useState<string | null>(null);
@@ -245,7 +260,10 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
     targetId?: string;
     at: number;
   } | null>(null);
-  const availableApps = useMemo(() => loadScopedAppsLocal(), [equipment.id]);
+  const availableApps = useMemo(
+    () => (scopedApps ? scopedApps : loadScopedAppsLocal()),
+    [scopedApps, equipment.id]
+  );
   const [placementAnnotationDraft, setPlacementAnnotationDraft] = useState<{
     active: boolean;
     type: Annotation3DType;
@@ -305,6 +323,18 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
     setFilesPanelKind('all');
     setScene3dLabOpen(false);
   }, [equipment.id]);
+
+  useEffect(() => {
+    let active = true;
+    getAllBinary3DAssetIdsLocal()
+      .then((ids) => {
+        if (active) setOffline3DCachedIds(new Set(ids));
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [equipment.id, equipment.model3DAssets?.length]);
 
   useEffect(() => {
     if (!pendingAction3D || viewMode !== '3d') return;
@@ -1259,6 +1289,15 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
               xrayMode={xrayMode}
               optimizeTextures={optimizeTextures}
               workspaceMode={workspaceMode}
+              deviceMode={deviceMode}
+              offlineCachedIds={offline3DCachedIds}
+              onAssetCachedOffline={(assetId) => {
+                setOffline3DCachedIds((prev) => {
+                  const next = new Set(prev);
+                  next.add(assetId);
+                  return next;
+                });
+              }}
               interactionSettings={
                 trainingProject.interactionSettings || DEFAULT_INTERACTION_SETTINGS
               }
@@ -1677,6 +1716,7 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
               {assetsList.map((asset) => {
                 const isSelected = asset.id === activeAsset?.id;
                 const isConfirming = confirmRemoveAssetId === asset.id;
+                const offlineBadge = resolveAssetOfflineAvailability(asset, offline3DCachedIds);
                 return (
                   <div
                     key={asset.id}
@@ -1696,13 +1736,24 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
                         }}
                         className="text-left min-w-0 flex-1 cursor-pointer"
                       >
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <span className="px-1.5 py-0.5 rounded bg-[#101B2D] text-[#F28C28] text-[10px] font-mono font-bold uppercase">
                             {asset.sourceKind === 'procedural'
                               ? 'Padrão 3D'
                               : asset.sourceKind === 'ai_image_3d'
                               ? 'IA 3D'
                               : asset.sourceKind.toUpperCase()}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                              offlineBadge.availability === 'offline_ready'
+                                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                : offlineBadge.availability === 'local_device'
+                                ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                                : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                            }`}
+                          >
+                            {offlineBadge.label}
                           </span>
                           {isSelected && (
                             <span className="inline-flex items-center gap-0.5 text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
@@ -3176,7 +3227,7 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
       />
 
       {scene3dLabOpen && (
-        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-2 sm:p-6">
+        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-0 sm:p-6">
           <div className="w-full max-w-6xl">
             <ErrorBoundary
               compact
@@ -3184,11 +3235,12 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
               fallbackDescription="Verifique a integridade do arquivo GLB/GLTF selecionado e tente novamente."
             >
               <Scene3DViewer
-                className="!h-[86vh]"
+                className="!h-[100dvh] sm:!h-[86dvh] rounded-none sm:rounded-2xl"
+                deviceMode={deviceMode}
                 initialModelUrl={
                   activeAsset &&
                   (activeAsset.sourceKind === 'glb' || activeAsset.sourceKind === 'gltf')
-                    ? activeAsset.fileServerUrl || activeAsset.fileDataUrl
+                    ? buildAppAssetUrl(activeAsset.fileServerUrl || activeAsset.fileDataUrl || '') || undefined
                     : undefined
                 }
                 initialModelName={

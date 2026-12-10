@@ -11,6 +11,7 @@ import {
   TrainingContent,
 } from '../types/mining';
 import { parseJsonResponseSafe } from '../utils/security';
+import { buildAuthHeaders } from './authService';
 
 export interface RestoredStoreData {
   contents: TrainingContent[];
@@ -24,7 +25,10 @@ export interface RestoredStoreData {
 }
 
 export async function fetchGitHubStatus(): Promise<GitHubStatusInfo> {
-  const res = await fetch('/api/github/status');
+  const res = await fetch('/api/github/status', {
+    credentials: 'include',
+    headers: buildAuthHeaders(),
+  });
   if (!res.ok) {
     const err = await parseJsonResponseSafe<{ error?: string }>(res).catch(() => ({ error: undefined }));
     throw new Error(err.error || `HTTP ${res.status}`);
@@ -33,7 +37,11 @@ export async function fetchGitHubStatus(): Promise<GitHubStatusInfo> {
 }
 
 export async function checkGitHubHealth(): Promise<GitHubHealthInfo> {
-  const res = await fetch('/api/github/health', { method: 'POST' });
+  const res = await fetch('/api/github/health', {
+    method: 'POST',
+    credentials: 'include',
+    headers: buildAuthHeaders(),
+  });
   return parseJsonResponseSafe<GitHubHealthInfo>(res, 'Falha ao validar saúde da conexão GitHub.');
 }
 
@@ -44,7 +52,8 @@ export async function initializeGitHubRepository(actor: string): Promise<{
 }> {
   const res = await fetch('/api/github/initialize', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ actor }),
   });
   if (!res.ok) {
@@ -60,7 +69,8 @@ export async function syncWithGitHubServer(actor: string): Promise<{
 }> {
   const res = await fetch('/api/github/sync', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ actor }),
   });
   if (!res.ok) {
@@ -75,7 +85,10 @@ export async function listPlatformBackups(): Promise<{
   backups: PlatformBackupItem[];
   remoteError?: string;
 }> {
-  const res = await fetch('/api/github/backups');
+  const res = await fetch('/api/github/backups', {
+    credentials: 'include',
+    headers: buildAuthHeaders(),
+  });
   if (!res.ok) {
     const err = await parseJsonResponseSafe<{ error?: string }>(res).catch(() => ({ error: undefined }));
     throw new Error(err.error || `Falha ao listar backups (HTTP ${res.status})`);
@@ -90,7 +103,8 @@ export async function createPlatformBackup(label: string, actor: string): Promis
 }> {
   const res = await fetch('/api/github/backups', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ label, actor }),
   });
   if (!res.ok) {
@@ -107,7 +121,8 @@ export async function restorePlatformBackup(params: {
 }): Promise<{ safetyBackupId: string; store: RestoredStoreData }> {
   const res = await fetch('/api/github/backups/restore', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(params),
   });
   if (!res.ok) {
@@ -118,7 +133,10 @@ export async function restorePlatformBackup(params: {
 }
 
 export async function fetchGitHubHistory(limit = 20): Promise<PlatformHistoryData> {
-  const res = await fetch(`/api/github/history?limit=${encodeURIComponent(String(limit))}`);
+  const res = await fetch(`/api/github/history?limit=${encodeURIComponent(String(limit))}`, {
+    credentials: 'include',
+    headers: buildAuthHeaders(),
+  });
   if (!res.ok) {
     const err = await parseJsonResponseSafe<{ error?: string }>(res).catch(() => ({ error: undefined }));
     throw new Error(err.error || `Falha ao buscar histórico (HTTP ${res.status})`);

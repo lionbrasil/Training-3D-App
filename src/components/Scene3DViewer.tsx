@@ -37,6 +37,16 @@ import {
 } from 'lucide-react';
 import { ArCapabilityReport, detectArCapabilities } from '../services/arCapabilityService';
 import { validateSafeUrl, validateUploadedFile } from '../utils/security';
+import { Mobile3DHud, Mobile3DPartItem, Mobile3DTabId } from './Mobile3DHud';
+import {
+  CameraPresetId,
+  classifyTapGesture,
+  computeCameraPresetPose,
+  emitMobile3DActive,
+  QualityPreset,
+  resolveQualityConfig,
+  TapPoint,
+} from '../utils/mobile3dUtils';
 
 export interface Scene3DNodePart {
   id: string;
@@ -81,6 +91,7 @@ export interface Scene3DViewerProps {
   initialTextureUrl?: string;
   initialNotes?: Scene3DNote[];
   className?: string;
+  deviceMode?: 'auto' | 'mobile' | 'desktop';
   onModelLoaded?: (info: Scene3DModelInfo) => void;
   onPartSelect?: (part: Scene3DNodePart | null) => void;
   onNotesChange?: (notes: Scene3DNote[]) => void;
@@ -533,6 +544,7 @@ export const Scene3DViewer: React.FC<Scene3DViewerProps> = ({
   initialTextureUrl,
   initialNotes,
   className = '',
+  deviceMode = 'auto',
   onModelLoaded,
   onPartSelect,
   onNotesChange,
@@ -572,6 +584,12 @@ export const Scene3DViewer: React.FC<Scene3DViewerProps> = ({
   const xrSessionRef = useRef<XRSession | null>(null);
   const xrHitTestSourceRef = useRef<XRHitTestSource | null>(null);
   const arStreamRef = useRef<MediaStream | null>(null);
+  const lastLoadSourceRef = useRef<{
+    sourceUrl: string;
+    displayName: string;
+    sourceType: 'glb_file' | 'glb_url';
+    sizeBytes?: number;
+  } | null>(null);
 
   // DOM refs for 60fps compositor-only floating 3D technical notes (zero per-frame React re-renders)
   const noteCardElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
@@ -594,6 +612,41 @@ export const Scene3DViewer: React.FC<Scene3DViewerProps> = ({
   const [dockCollapsed, setDockCollapsed] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
+
+  // Mobile UX & Quality State
+  const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>(() =>
+    typeof window !== 'undefined'
+      ? { w: window.innerWidth, h: window.innerHeight }
+      : { w: 1280, h: 800 }
+  );
+  const [qualityPreset, setQualityPreset] = useState<QualityPreset>('auto');
+  const [mobileActiveTab, setMobileActiveTab] = useState<Mobile3DTabId | null>(null);
+  const [mobileControlsHidden, setMobileControlsHidden] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onResize = () => {
+      setViewportSize({ w: window.innerWidth, h: window.innerHeight });
+    };
+    window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onResize);
+    };
+  }, []);
+
+  const isNarrowViewport = viewportSize.w < 1024;
+  const isLandscape = viewportSize.w > viewportSize.h;
+  const isMobile3D =
+    deviceMode === 'mobile' || (deviceMode !== 'desktop' && isNarrowViewport);
+
+  useEffect(() => {
+    emitMobile3DActive('scene-3d-viewer', isMobile3D);
+    return () => {
+      emitMobile3DActive('scene-3d-viewer', false);
+    };
+  }, [isMobile3D]);
 
   const [modelUrlInput, setModelUrlInput] = useState(initialModelUrl || '');
   const [textureUrlInput, setTextureUrlInput] = useState(initialTextureUrl || '');
@@ -882,6 +935,10 @@ export const Scene3DViewer: React.FC<Scene3DViewerProps> = ({
     renderer.domElement.style.display = 'block';
     renderer.domElement.style.width = '100%';
     renderer.domElement.style.height = '100%';
+    renderer.domElement.style.touchAction = 'none';
+    renderer.domElement.style.overscrollBehavior = 'contain';
+    mountEl.style.touchAction = 'none';
+    mountEl.style.overscrollBehavior = 'contain';
     mountEl.innerHTML = '';
     mountEl.appendChild(renderer.domElement);
     rendererRef.current = renderer;
@@ -982,12 +1039,17 @@ export const Scene3DViewer: React.FC<Scene3DViewerProps> = ({
     arAnchorGroup.add(reticleGroup);
     reticleRef.current = reticleGroup;
 
-    // OrbitControls
+    // OrbitControls (mobile touch-calibrated: 1 finger rotate, 2 fingers pinch zoom + pan)
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = !isSoftwareGl;
     controls.dampingFactor = 0.07;
     controls.enableZoom = true;
     controls.enablePan = true;
+    controls.screenSpacePanning = true;
+    controls.touches = {
+      ONE: THREE.TOUCH.ROTATE,
+      TWO: THREE.TOUCH.DOLLY_PAN,
+    };
     controls.maxPolarAngle = Math.PI / 2 - 0.03;
     controls.minDistance = 1.0;
     controls.maxDistance = 18;
@@ -999,15 +1061,17 @@ export const Scene3DViewer: React.FC<Scene3DViewerProps> = ({
       renderer.compile(scene, camera);
     }
 
-    // Coalesced On-Demand Rendering + Software-WebGL Pacing
+    // Coalesced On-Demand Rendering + Software-WebGL Pacing + Background Visibility Pause
     const clock = new THREE.Clock();
     let frameId = 0;
     let renderBusy = false;
     let renderDirty = false;
     let disposed = false;
+    let isDocHidden =
+      typeof document !== 'undefined' ? document.visibilityState === 'hidden' : false;
 
     function afterDraw(cb: () => void) {
-      if (disposed) return;
+      if (disposed || isDocHidden) return;
       const gl = renderer.getContext() as WebGL2RenderingContext;
       if (!gl || typeof gl.fenceSync !== 'function') {
         frameId = window.setTimeout(cb, 80);
@@ -1016,7 +1080,7 @@ export const Scene3DViewer: React.FC<Scene3DViewerProps> = ({
       const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
       gl.flush();
       const poll = () => {
-        if (disposed) return;
+        if (disposed || isDocHidden) return;
         const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
         if (state === gl.UNSIGNALED) {
           frameId = window.setTimeout(poll, 5);
@@ -1029,7 +1093,7 @@ export const Scene3DViewer: React.FC<Scene3DViewerProps> = ({
     }
 
     const requestRender = () => {
-      if (disposed || renderer.xr.isPresenting) return;
+      if (disposed || renderer.xr.isPresenting || isDocHidden) return;
       if (renderBusy) {
         renderDirty = true;
         return;
@@ -1097,7 +1161,13 @@ export const Scene3DViewer: React.FC<Scene3DViewerProps> = ({
 
     // Raycasting for direct click on 3D pieces & surface note placement (ignoring camera orbit drags)
     const raycaster = new THREE.Raycaster();
-    let pointerDownPos: { x: number; y: number } | null = null;
+    const activeTouches = new Set<number>();
+    let pointerDownPos: TapPoint | null = null;
+    let pointerDownAt = 0;
+    let pointerMultiTouch = false;
+    let pointerDownId: number | null = null;
+    let lastTapTime = 0;
+    let lastTapPos: TapPoint | null = null;
     let lastHoverCheck = 0;
 
     const resolveHitDetails = (
@@ -1149,10 +1219,20 @@ export const Scene3DViewer: React.FC<Scene3DViewerProps> = ({
     };
 
     const onPointerDown = (ev: PointerEvent) => {
+      activeTouches.add(ev.pointerId);
+      if (activeTouches.size > 1) {
+        pointerMultiTouch = true;
+        pointerDownPos = null;
+        return;
+      }
+      pointerDownId = ev.pointerId;
       pointerDownPos = { x: ev.clientX, y: ev.clientY };
+      pointerDownAt = performance.now();
+      pointerMultiTouch = false;
     };
 
     const onPointerMove = (ev: PointerEvent) => {
+      if (ev.pointerType === 'touch') return;
       const now = performance.now();
       if (now - lastHoverCheck < 50) return;
       lastHoverCheck = now;
@@ -1166,23 +1246,86 @@ export const Scene3DViewer: React.FC<Scene3DViewerProps> = ({
     };
 
     const onPointerUp = (ev: PointerEvent) => {
-      if (!pointerDownPos) return;
-      const moved = Math.hypot(ev.clientX - pointerDownPos.x, ev.clientY - pointerDownPos.y);
+      activeTouches.delete(ev.pointerId);
+      if (!pointerDownPos || pointerDownId !== ev.pointerId) {
+        if (activeTouches.size === 0) {
+          pointerDownPos = null;
+          pointerMultiTouch = false;
+        }
+        return;
+      }
+
+      const endPoint: TapPoint = { x: ev.clientX, y: ev.clientY };
+      const now = performance.now();
+      const tapResult = classifyTapGesture({
+        startPos: pointerDownPos,
+        endPos: endPoint,
+        elapsedMs: now - pointerDownAt,
+        isMultiTouch: pointerMultiTouch,
+        lastTapTime,
+        lastTapPos,
+        nowMs: now,
+      });
+
       pointerDownPos = null;
-      if (moved > 5) return; // User was orbiting/panning camera
+      pointerDownId = null;
+      pointerMultiTouch = false;
+      if (tapResult.kind === 'ignore') return;
+
       const hit = resolveHitDetails(ev.clientX, ev.clientY);
       if (!hit) return;
+
+      lastTapTime = tapResult.nextLastTapTime;
+      lastTapPos = tapResult.nextLastTapPos;
+
       handlePartInteractionRef.current(
         hit.partId,
         clickBehaviorRef.current,
         hit.pointWorld,
         hit.normalWorld
       );
+
+      if (tapResult.kind === 'double_tap') {
+        const node = partNodesMapRef.current.get(hit.partId);
+        if (node) {
+          node.updateMatrixWorld(true);
+          _box3.setFromObject(node);
+          if (!_box3.isEmpty()) {
+            _box3.getCenter(_vec3Center);
+            _box3.getSize(_vec3Size);
+            const radius = Math.max(_vec3Size.x, _vec3Size.y, _vec3Size.z, 0.35);
+            _targetControlsPos.copy(_vec3Center);
+            _targetCamPos.set(
+              _vec3Center.x + radius * 1.45,
+              _vec3Center.y + radius * 0.85,
+              _vec3Center.z + radius * 1.55
+            );
+            smoothResetActiveRef.current = true;
+            requestRender();
+          }
+        }
+      }
     };
+
+    const onPointerCancel = (ev: PointerEvent) => {
+      activeTouches.delete(ev.pointerId);
+      pointerDownPos = null;
+      pointerDownId = null;
+      pointerMultiTouch = false;
+    };
+
+    const onVisibilityChange = () => {
+      isDocHidden = document.visibilityState === 'hidden';
+      if (!isDocHidden) {
+        requestRender();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
     renderer.domElement.addEventListener('pointermove', onPointerMove);
     renderer.domElement.addEventListener('pointerup', onPointerUp);
+    renderer.domElement.addEventListener('pointercancel', onPointerCancel);
 
     // WebGL context loss safety
     const onContextLost = (ev: Event) => {
@@ -1221,9 +1364,11 @@ export const Scene3DViewer: React.FC<Scene3DViewerProps> = ({
       controls.removeEventListener('start', handleControlsStart);
       controls.removeEventListener('change', handleControlsChange);
       controls.dispose();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       renderer.domElement.removeEventListener('pointermove', onPointerMove);
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
+      renderer.domElement.removeEventListener('pointercancel', onPointerCancel);
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
 
@@ -1266,6 +1411,7 @@ export const Scene3DViewer: React.FC<Scene3DViewerProps> = ({
   // Load GLB/GLTF from URL or Object URL
   const loadGlbFromSource = useCallback(
     (sourceUrl: string, displayName: string, sourceType: 'glb_file' | 'glb_url', sizeBytes?: number) => {
+      lastLoadSourceRef.current = { sourceUrl, displayName, sourceType, sizeBytes };
       setLoadError(null);
       setLoadingProgress(5);
 
@@ -1574,6 +1720,27 @@ export const Scene3DViewer: React.FC<Scene3DViewerProps> = ({
 
     requestRenderRef.current();
   }, [lightingPreset, exposure, showGrid, autoRotate, arMode]);
+
+  // Sync dynamic Mobile/Desktop WebGL Quality Preset (DPR, shadows, damping)
+  useEffect(() => {
+    const renderer = rendererRef.current;
+    const controls = controlsRef.current;
+    const key = keyLightRef.current;
+    if (!renderer) return;
+    const q = resolveQualityConfig(
+      qualityPreset,
+      isSoftwareGlRef.current,
+      typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+      isMobile3D
+    );
+    renderer.setPixelRatio(q.pixelRatioCap);
+    renderer.shadowMap.enabled = q.shadows;
+    if (key) key.castShadow = q.shadows;
+    if (controls) {
+      controls.enableDamping = q.preset !== 'low' && !isSoftwareGlRef.current;
+    }
+    requestRenderRef.current();
+  }, [qualityPreset, isMobile3D]);
 
   // Sync AR anchor transform & ground reticle
   useEffect(() => {
@@ -2282,18 +2449,100 @@ export const Scene3DViewer: React.FC<Scene3DViewerProps> = ({
     requestRenderRef.current();
   };
 
+  const applyCameraPreset = (preset: CameraPresetId) => {
+    const targetVec = controlsRef.current?.target || DEFAULT_CONTROLS_TARGET;
+    const pose = computeCameraPresetPose(preset, [targetVec.x, targetVec.y, targetVec.z], 5.2);
+    _targetControlsPos.set(pose.target[0], pose.target[1], pose.target[2]);
+    _targetCamPos.set(pose.position[0], pose.position[1], pose.position[2]);
+    smoothResetActiveRef.current = true;
+    requestRenderRef.current();
+  };
+
+  const orbitByDelta = (azimuthDelta: number) => {
+    const camera = cameraRef.current;
+    const controls = controlsRef.current;
+    if (!camera || !controls) return;
+    smoothResetActiveRef.current = false;
+    const offset = camera.position.clone().sub(controls.target);
+    const sph = new THREE.Spherical().setFromVector3(offset);
+    sph.theta += azimuthDelta;
+    offset.setFromSpherical(sph);
+    camera.position.copy(controls.target).add(offset);
+    camera.lookAt(controls.target);
+    controls.update();
+    requestRenderRef.current();
+  };
+
+  const zoomByDelta = (scaleFactor: number) => {
+    const camera = cameraRef.current;
+    const controls = controlsRef.current;
+    if (!camera || !controls) return;
+    smoothResetActiveRef.current = false;
+    const offset = camera.position.clone().sub(controls.target);
+    const nextDist = THREE.MathUtils.clamp(
+      offset.length() * scaleFactor,
+      controls.minDistance,
+      controls.maxDistance
+    );
+    offset.setLength(nextDist);
+    camera.position.copy(controls.target).add(offset);
+    controls.update();
+    requestRenderRef.current();
+  };
+
+  const toggleFullscreenSafe = () => {
+    setIsFullscreen((prev) => {
+      const next = !prev;
+      const el = containerRef.current;
+      if (next && el && el.requestFullscreen && !document.fullscreenElement) {
+        el.requestFullscreen().catch(() => undefined);
+      } else if (!next && document.fullscreenElement) {
+        document.exitFullscreen().catch(() => undefined);
+      }
+      return next;
+    });
+  };
+
   const handleRestoreStarterModel = () => {
     const starter = createProceduralStarterAssembly();
     mountModelIntoAnchor(starter, 'Conjunto Hidráulico Padrão', 'procedural');
     onNotify?.('Modelo padrão restaurado na cena.', 'info');
   };
 
-  const viewportContainerClass = useMemo(
+  const viewportContainerClass = useMemo(() => {
+    if (isFullscreen) {
+      return `fixed inset-0 z-50 w-screen h-[100dvh] bg-[#0F1726] select-none overflow-hidden flex ${
+        isMobile3D && isLandscape ? 'flex-row' : 'flex-col'
+      }`;
+    }
+    if (isMobile3D) {
+      return isLandscape
+        ? `relative w-full h-[80dvh] min-h-[360px] rounded-2xl overflow-hidden bg-[#0F1726] border border-[#243247] select-none flex flex-row ${className}`
+        : `relative w-full h-[82dvh] min-h-[460px] rounded-2xl overflow-hidden bg-[#0F1726] border border-[#243247] select-none flex flex-col ${className}`;
+    }
+    return `relative w-full h-[520px] sm:h-[600px] rounded-2xl overflow-hidden bg-[#0F1726] border border-[#243247] select-none ${className}`;
+  }, [isFullscreen, isMobile3D, isLandscape, className]);
+
+  const mobilePartsList: Mobile3DPartItem[] = useMemo(
     () =>
-      isFullscreen
-        ? 'fixed inset-0 z-50 w-screen h-screen bg-[#0F1726] select-none overflow-hidden'
-        : `relative w-full h-[520px] sm:h-[600px] rounded-2xl overflow-hidden bg-[#0F1726] border border-[#243247] select-none ${className}`,
-    [isFullscreen, className]
+      modelParts.map((part) => ({
+        id: part.id,
+        name: part.name,
+        subtitle: `${part.nodeType} · ${part.triangleCount.toLocaleString('pt-BR')} tri`,
+        isHidden: hiddenPartIds.includes(part.id),
+        isIsolated: isolatedPartId === part.id,
+      })),
+    [modelParts, hiddenPartIds, isolatedPartId]
+  );
+
+  const selectedNodePart = useMemo(
+    () => modelParts.find((p) => p.id === selectedPartId) || null,
+    [modelParts, selectedPartId]
+  );
+
+  const selectedNotesForPart = useMemo(
+    () => (selectedPartId ? notes.filter((n) => n.partId === selectedPartId) : []),
+    [notes, selectedPartId]
   );
 
   return (
@@ -2358,7 +2607,8 @@ export const Scene3DViewer: React.FC<Scene3DViewerProps> = ({
       {/* Isolated Three.js WebGL Mount Container */}
       <div
         ref={canvasMountRef}
-        className="relative z-[1] w-full h-full cursor-grab active:cursor-grabbing"
+        style={{ touchAction: 'none', overscrollBehavior: 'contain' }}
+        className="relative z-[1] flex-1 min-w-0 min-h-0 w-full h-full cursor-grab active:cursor-grabbing touch-none overscroll-contain"
       />
 
       {/* SVG Leader Stems & Surface Anchor Dots for Floating 3D Notes */}
@@ -2532,7 +2782,8 @@ export const Scene3DViewer: React.FC<Scene3DViewerProps> = ({
         )}
       </div>
 
-      {/* Top Overlay Header (Minimal & Unobtrusive — zero viewport center occlusion) */}
+      {/* Top Overlay Header (Desktop only — Mobile uses Mobile3DHud) */}
+      {!isMobile3D && (
       <div className="pointer-events-none absolute top-3 left-3 right-3 z-10 flex flex-wrap items-start justify-between gap-2">
         <div className="pointer-events-auto rounded-xl bg-[#101B2D]/90 border border-[#243247] px-3.5 py-2 text-white max-w-md">
           <div className="flex items-center gap-2">
@@ -2673,7 +2924,7 @@ export const Scene3DViewer: React.FC<Scene3DViewerProps> = ({
 
           <button
             type="button"
-            onClick={() => setIsFullscreen((v) => !v)}
+            onClick={toggleFullscreenSafe}
             title={isFullscreen ? 'Sair da tela cheia' : 'Tela cheia'}
             className="min-h-[40px] px-2.5 py-1.5 rounded-xl bg-[#101B2D]/90 hover:bg-[#1B2738] text-white border border-[#243247] text-xs font-semibold inline-flex items-center justify-center whitespace-nowrap shrink-0 cursor-pointer"
           >
@@ -2696,6 +2947,21 @@ export const Scene3DViewer: React.FC<Scene3DViewerProps> = ({
           )}
         </div>
       </div>
+      )}
+
+      {/* Mobile Top Close Button when rendered as modal */}
+      {isMobile3D && onClose && (
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Fechar visualizador 3D"
+          className="absolute top-3 left-3 z-20 min-h-[48px] min-w-[48px] px-3 rounded-xl bg-[#101B2D]/95 border border-[#243247] text-white inline-flex items-center justify-center gap-1.5 text-xs font-bold shadow-lg cursor-pointer"
+          style={{ top: 'max(0.75rem, env(safe-area-inset-top))' }}
+        >
+          <X className="w-4 h-4 text-[#F28C28]" />
+          <span>Fechar</span>
+        </button>
+      )}
 
       {/* Drag & Drop Target Overlay */}
       {isDragOver && (
@@ -2725,26 +2991,44 @@ export const Scene3DViewer: React.FC<Scene3DViewerProps> = ({
         </div>
       )}
 
-      {/* Error / WebGL Context Fallback Banner */}
+      {/* Error / WebGL Context Fallback Banner with Retry CTA */}
       {(loadError || webglLost || arStatusMessage) && (
-        <div className="absolute top-20 left-1/2 -translate-x-1/2 z-20 max-w-lg w-[92%] rounded-xl bg-[#101B2D]/95 border border-[#F28C28]/60 px-3.5 py-2 text-xs text-white flex items-center justify-between gap-2">
-          <span className="leading-snug">
+        <div className="absolute top-16 left-1/2 -translate-x-1/2 z-20 max-w-lg w-[92%] rounded-xl bg-[#101B2D]/95 border border-[#F28C28]/60 px-3.5 py-2.5 text-xs text-white flex flex-wrap items-center justify-between gap-2 shadow-xl">
+          <span className="leading-snug flex-1 min-w-[200px]">
             {webglLost
-              ? 'Contexto WebGL suspenso temporariamente pelo navegador. Tentando restaurar...'
+              ? 'Contexto WebGL suspenso temporariamente pelo navegador. Reduza a qualidade para Média/Baixa se necessário.'
               : loadError || arStatusMessage}
           </span>
-          {(loadError || arStatusMessage) && (
-            <button
-              type="button"
-              onClick={() => {
-                setLoadError(null);
-                setArStatusMessage(null);
-              }}
-              className="text-[#9FB0C7] hover:text-white shrink-0 cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          )}
+          <div className="flex items-center gap-1.5 shrink-0">
+            {loadError && lastLoadSourceRef.current && (
+              <button
+                type="button"
+                onClick={() => {
+                  const last = lastLoadSourceRef.current;
+                  if (last) {
+                    loadGlbFromSource(last.sourceUrl, last.displayName, last.sourceType, last.sizeBytes);
+                  }
+                }}
+                className="min-h-[48px] px-3 rounded-lg bg-[#F28C28] text-[#101B2D] font-bold text-xs inline-flex items-center gap-1 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Tentar novamente
+              </button>
+            )}
+            {(loadError || arStatusMessage) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setLoadError(null);
+                  setArStatusMessage(null);
+                }}
+                aria-label="Fechar aviso"
+                className="min-h-[48px] min-w-[48px] inline-flex items-center justify-center text-[#9FB0C7] hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -2853,6 +3137,8 @@ export const Scene3DViewer: React.FC<Scene3DViewerProps> = ({
           </form>
         )}
 
+        {!isMobile3D && (
+        <>
         <button
           type="button"
           onClick={() => setDockCollapsed((v) => !v)}
@@ -3539,7 +3825,123 @@ export const Scene3DViewer: React.FC<Scene3DViewerProps> = ({
             )}
           </div>
         )}
+        </>
+        )}
       </div>
+
+      {isMobile3D && (
+        <Mobile3DHud
+          modelTitle={modelInfo.name}
+          parts={mobilePartsList}
+          selectedPartId={selectedPartId}
+          selectedPartMetadata={
+            selectedNodePart && selectedNotesForPart.length > 0
+              ? {
+                  componentId: selectedNodePart.id,
+                  name: selectedNodePart.name,
+                  technicalCode: '',
+                  functionDesc: '',
+                  locationDesc: '',
+                  operationDesc: '',
+                  characteristics: '',
+                  possibleFailures: '',
+                  inspectionProcedures: '',
+                  complementaryInfo: selectedNotesForPart
+                    .map((n) => `${n.title}${n.text ? `: ${n.text}` : ''}`)
+                    .join(' · '),
+                  attachments: [],
+                  updatedAt: '',
+                }
+              : null
+          }
+          selectedDetectedInfo={
+            selectedNodePart
+              ? {
+                  componentId: selectedNodePart.id,
+                  name: selectedNodePart.name,
+                  defaultSpec: '',
+                  worldCenter: [0, 1, 0],
+                }
+              : null
+          }
+          isolatedPartId={isolatedPartId}
+          hiddenPartIds={hiddenPartIds}
+          isLandscape={isLandscape}
+          isFullscreen={isFullscreen}
+          controlsHidden={mobileControlsHidden}
+          activeTab={mobileActiveTab}
+          onChangeTab={(tab) => setMobileActiveTab(tab)}
+          onToggleControlsHidden={(hidden) => setMobileControlsHidden(hidden)}
+          onToggleFullscreen={toggleFullscreenSafe}
+          onTakePhoto={handleTakeScreenshot}
+          onRotateLeft={() => orbitByDelta(0.35)}
+          onRotateRight={() => orbitByDelta(-0.35)}
+          onZoomIn={() => zoomByDelta(0.84)}
+          onZoomOut={() => zoomByDelta(1.18)}
+          onApplyPreset={(preset) => applyCameraPreset(preset)}
+          onCenterCamera={() => {
+            if (selectedPartId) {
+              focusPartById(selectedPartId);
+            } else {
+              handleResetView();
+            }
+          }}
+          onResetAll={handleResetView}
+          onSelectPart={(partId, focus = false) => {
+            const found = modelParts.find((p) => p.id === partId) || null;
+            setSelectedPartId(partId);
+            onPartSelectRef.current?.(found);
+            if (focus) focusPartById(partId);
+          }}
+          onToggleIsolatePart={toggleIsolatePart}
+          onToggleHidePart={toggleHidePart}
+          onShowAllParts={showAllParts}
+          hasAnimations={modelInfo.animationCount > 0}
+          animationReasonIfDisabled={
+            modelInfo.animationCount === 0
+              ? 'Este modelo não contém trilhas de animação no arquivo .GLB/.GLTF. Use os gestos para girar, aproximar ou inspecionar peças.'
+              : undefined
+          }
+          isAnimationPlaying={animPlaying}
+          onToggleAnimation={() => setAnimPlaying((v) => !v)}
+          autoOrbit={autoRotate}
+          onToggleAutoOrbit={() => setAutoRotate((v) => !v)}
+          qualityPreset={qualityPreset}
+          isSoftwareGl={isSoftwareGlRef.current}
+          onChangeQualityPreset={(preset) => setQualityPreset(preset)}
+          offlineStatus={modelInfo.source === 'glb_url' ? 'online_only' : 'local_device'}
+          offlineLabel={modelInfo.source === 'glb_url' ? 'Somente online' : 'Local no aparelho'}
+          extraSettingsActions={
+            <div className="pt-1 flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => modelFileInputRef.current?.click()}
+                className="min-h-[48px] flex-1 px-3 rounded-xl bg-[#1B2738] border border-[#2A394E] text-xs font-bold text-white inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Upload className="w-4 h-4 text-[#F28C28]" />
+                Importar .GLB
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setClickBehavior('annotate');
+                  setShowFloatingNotes(true);
+                  if (selectedPartId) {
+                    openNoteComposerForPart(selectedPartId);
+                  } else {
+                    onNotify?.('Toque diretamente em qualquer peça do modelo para fixar uma nota.', 'info');
+                  }
+                }}
+                className="min-h-[48px] flex-1 px-3 rounded-xl bg-[#1B2738] border border-[#2A394E] text-xs font-bold text-white inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <MapPin className="w-4 h-4 text-[#F28C28]" />
+                {clickBehavior === 'annotate' ? 'Marcando no 3D' : 'Nota na Peça'}
+              </button>
+            </div>
+          }
+        />
+      )}
     </div>
   );
 };
+

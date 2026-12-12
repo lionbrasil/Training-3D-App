@@ -26,8 +26,18 @@ import {
   ZoomIn,
   ZoomOut,
   Camera,
+  FileText,
+  FolderOpen,
+  Hand,
+  Link2,
+  Mic,
+  MicOff,
+  SwitchCamera,
+  Trash2,
+  Upload,
+  Video,
 } from 'lucide-react';
-import { Component3DMetadata } from '../types/mining';
+import { Component3DMetadata, UnifiedMediaViewerItem } from '../types/mining';
 import { DetectedComponentInfo } from './ComponentInspectionDrawer';
 import {
   buildComponentTechnicalSummary,
@@ -37,7 +47,14 @@ import {
   resolveQualityConfig,
 } from '../utils/mobile3dUtils';
 
-export type Mobile3DTabId = 'view' | 'components' | 'info' | 'animation' | 'settings';
+export type Mobile3DTabId =
+  | 'library'
+  | 'files'
+  | 'components'
+  | 'view'
+  | 'info'
+  | 'animation'
+  | 'settings';
 
 export interface Mobile3DPartItem {
   id: string;
@@ -99,6 +116,23 @@ interface Mobile3DHudProps {
   downloadingOffline?: boolean;
   onDownloadOffline?: () => void;
   extraSettingsActions?: React.ReactNode;
+  // Library, Files, Voice & Gestures Integration
+  emptyScene?: boolean;
+  isSingleMesh?: boolean;
+  onOpenLibrary?: () => void;
+  onImport3DFile?: (file: File) => void;
+  onRemoveCurrentModel?: () => void;
+  voiceActive?: boolean;
+  voiceStatus?: string | null;
+  onToggleVoice?: () => void;
+  gesturesActive?: boolean;
+  gesturesPaused?: boolean;
+  onToggleGestures?: () => void;
+  onResumeGestures?: () => void;
+  onSwitchGestureCamera?: () => void;
+  preferFrontCamera?: boolean;
+  linkedFiles?: UnifiedMediaViewerItem[];
+  onOpenMediaItem?: (item: UnifiedMediaViewerItem) => void;
 }
 
 export const Mobile3DHud: React.FC<Mobile3DHudProps> = ({
@@ -148,6 +182,22 @@ export const Mobile3DHud: React.FC<Mobile3DHudProps> = ({
   downloadingOffline,
   onDownloadOffline,
   extraSettingsActions,
+  emptyScene = false,
+  isSingleMesh = false,
+  onOpenLibrary,
+  onImport3DFile,
+  onRemoveCurrentModel,
+  voiceActive = false,
+  voiceStatus = null,
+  onToggleVoice,
+  gesturesActive = false,
+  gesturesPaused = false,
+  onToggleGestures,
+  onResumeGestures,
+  onSwitchGestureCamera,
+  preferFrontCamera = true,
+  linkedFiles = [],
+  onOpenMediaItem,
 }) => {
   const [partSearch, setPartSearch] = useState('');
   const [disabledAnimBanner, setDisabledAnimBanner] = useState(false);
@@ -234,7 +284,150 @@ export const Mobile3DHud: React.FC<Mobile3DHudProps> = ({
     onChangeTab(activeTab === tabId ? null : tabId);
   };
 
+  const secondaryTabs: Array<{ id: Mobile3DTabId; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+    { id: 'view', label: 'Visualizar', icon: Eye },
+    { id: 'info', label: 'Info', icon: Info },
+    { id: 'animation', label: hasAnimations ? 'Animação' : 'Animação', icon: hasAnimations ? Play : Lock },
+    { id: 'settings', label: 'Config.', icon: Settings },
+  ];
+
   const renderDrawerBody = () => {
+    const quickBar = (
+      <div className="grid grid-cols-4 gap-1.5 pb-2.5 mb-2.5 border-b border-white/10">
+        {secondaryTabs.map((st) => {
+          const Icon = st.icon;
+          const active = activeTab === st.id;
+          return (
+            <button
+              key={st.id}
+              type="button"
+              onClick={() => handleTabPress(st.id)}
+              className={`min-h-[40px] px-2 py-1 rounded-xl text-[11px] font-semibold inline-flex items-center justify-center gap-1 cursor-pointer ${
+                active
+                  ? 'bg-[#F28C28] text-[#101B2D]'
+                  : 'bg-[#1B2738] text-slate-200 border border-white/10'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">{st.label}</span>
+            </button>
+          );
+        })}
+      </div>
+    );
+
+    if (activeTab === 'library') {
+      return (
+        <div className="space-y-2.5">
+          {quickBar}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {onOpenLibrary && (
+              <button
+                type="button"
+                onClick={onOpenLibrary}
+                className="min-h-[48px] px-3 py-2 rounded-xl bg-[#F28C28] text-[#101B2D] text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <FolderOpen className="w-4 h-4" />
+                <span>Abrir Biblioteca 3D</span>
+              </button>
+            )}
+            {onImport3DFile && (
+              <label className="min-h-[48px] px-3 py-2 rounded-xl bg-[#1B2738] border border-white/15 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer">
+                <Upload className="w-4 h-4 text-sky-400" />
+                <span>Importar GLB/GLTF/OBJ</span>
+                <input
+                  type="file"
+                  accept=".glb,.gltf,.obj,.stl"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    e.target.value = '';
+                    if (f) onImport3DFile(f);
+                  }}
+                />
+              </label>
+            )}
+            {onRemoveCurrentModel && !emptyScene && (
+              <button
+                type="button"
+                onClick={onRemoveCurrentModel}
+                className="min-h-[48px] px-3 py-2 rounded-xl bg-[#1B2738] border border-amber-500/40 text-amber-200 text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer sm:col-span-2"
+              >
+                <Trash2 className="w-4 h-4 text-amber-400" />
+                <span>Remover Modelo da Tela (Preserva Arquivos)</span>
+              </button>
+            )}
+          </div>
+          {gesturesActive && (
+            <div className="p-2.5 rounded-xl bg-[#1B2738] border border-emerald-500/40 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold text-emerald-300">
+                {gesturesPaused ? 'Gestos pausados (palma aberta)' : 'Gestos 3D ativos na câmera'}
+              </span>
+              <div className="flex items-center gap-1.5">
+                {gesturesPaused && onResumeGestures && (
+                  <button
+                    type="button"
+                    onClick={onResumeGestures}
+                    className="min-h-[40px] px-3 rounded-lg bg-emerald-500 text-[#101B2D] text-[11px] font-bold cursor-pointer"
+                  >
+                    Retomar Gestos
+                  </button>
+                )}
+                {onSwitchGestureCamera && (
+                  <button
+                    type="button"
+                    onClick={onSwitchGestureCamera}
+                    className="min-h-[40px] px-3 rounded-lg bg-[#101B2D] border border-white/15 text-sky-300 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <SwitchCamera className="w-3.5 h-3.5" />
+                    {preferFrontCamera ? 'Câm. Frontal' : 'Câm. Traseira'}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    if (activeTab === 'files') {
+      return (
+        <div className="space-y-2.5">
+          {quickBar}
+          {linkedFiles.length === 0 ? (
+            <p className="text-xs text-slate-400 text-center py-4">
+              Nenhum arquivo técnico, vídeo ou link cadastrado para este item.
+            </p>
+          ) : (
+            <div className="space-y-1.5 max-h-[24dvh] overflow-y-auto pr-0.5">
+              {linkedFiles.map((file) => {
+                const Icon =
+                  file.kind === 'video' ? Video : file.kind === 'link' ? Link2 : FileText;
+                return (
+                  <button
+                    key={file.id}
+                    type="button"
+                    onClick={() => onOpenMediaItem?.(file)}
+                    className="w-full min-h-[48px] px-3 py-2 rounded-xl bg-[#1B2738] hover:border-[#F28C28] border border-white/10 text-left flex items-center gap-2.5 cursor-pointer"
+                  >
+                    <Icon className="w-4 h-4 text-[#F28C28] shrink-0" />
+                    <div className="min-w-0 flex-1">
+                      <span className="text-xs font-bold text-white block truncate">
+                        {file.title}
+                      </span>
+                      <span className="text-[10px] font-mono uppercase text-slate-400 block truncate">
+                        {file.kind} {file.subtitle ? `· ${file.subtitle}` : ''}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      );
+    }
+
     if (activeTab === 'view') {
       const presets: Array<{ id: CameraPresetId; label: string }> = [
         { id: 'front', label: 'Frontal' },
@@ -247,6 +440,7 @@ export const Mobile3DHud: React.FC<Mobile3DHudProps> = ({
 
       return (
         <div className="space-y-3">
+          {quickBar}
           {/* Touch Orbit & Zoom (min 48x48px) */}
           <div className="grid grid-cols-4 gap-2">
             <button
@@ -383,6 +577,15 @@ export const Mobile3DHud: React.FC<Mobile3DHudProps> = ({
     if (activeTab === 'components') {
       return (
         <div className="space-y-2.5">
+          {quickBar}
+          {isSingleMesh && (
+            <div className="p-2.5 rounded-xl bg-amber-950/60 border border-amber-500/50 text-[11px] text-amber-200 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <span>
+                Modelo de malha única detectado — seleção individual de subcomponentes indisponível.
+              </span>
+            </div>
+          )}
           {/* Search Bar (16px font prevents iOS Safari zoom) */}
           <div className="relative">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -533,7 +736,9 @@ export const Mobile3DHud: React.FC<Mobile3DHudProps> = ({
     if (activeTab === 'info') {
       if (!selectedPartId || !selectedPartItem) {
         return (
-          <div className="p-3 rounded-xl bg-[#1B2738] border border-white/10 text-center space-y-2">
+          <div className="space-y-2.5">
+            {quickBar}
+            <div className="p-3 rounded-xl bg-[#1B2738] border border-white/10 text-center space-y-2">
             <Info className="w-6 h-6 text-[#F28C28] mx-auto" />
             <p className="text-xs font-semibold text-white">
               Toque em uma peça no modelo 3D (ou selecione na aba Componentes) para ver seus dados técnicos.
@@ -547,11 +752,13 @@ export const Mobile3DHud: React.FC<Mobile3DHudProps> = ({
               <span>Ver Lista de Peças ({parts.length})</span>
             </button>
           </div>
+          </div>
         );
       }
 
       return (
         <div className="space-y-3">
+          {quickBar}
           <div className="p-3 rounded-xl bg-[#1B2738] border border-[#F28C28]/60 space-y-1">
             <span className="text-[10px] font-mono uppercase tracking-wider text-[#F28C28] block">
               Peça Selecionada em Destaque
@@ -644,6 +851,7 @@ export const Mobile3DHud: React.FC<Mobile3DHudProps> = ({
     if (activeTab === 'animation') {
       return (
         <div className="space-y-3">
+          {quickBar}
           {!hasAnimations ? (
             <div className="p-3 rounded-xl bg-[#1B2738] border border-amber-500/40 text-xs text-slate-200 flex items-start gap-2.5">
               <Lock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
@@ -704,6 +912,7 @@ export const Mobile3DHud: React.FC<Mobile3DHudProps> = ({
 
       return (
         <div className="space-y-3">
+          {quickBar}
           {/* Quality Selector */}
           <div>
             <p className="text-[11px] font-semibold text-slate-300 mb-1.5">
@@ -775,17 +984,58 @@ export const Mobile3DHud: React.FC<Mobile3DHudProps> = ({
   };
 
   const navItems: Array<{
-    id: Mobile3DTabId;
+    id: 'library' | 'files' | 'voice' | 'gestures' | 'components';
     label: string;
     icon: React.ComponentType<{ className?: string }>;
-    disabled?: boolean;
+    isActive?: boolean;
+    onPress: () => void;
   }> = [
-    { id: 'view', label: 'Visualizar', icon: Eye },
-    { id: 'components', label: 'Componentes', icon: Layers },
-    { id: 'info', label: 'Informações', icon: Info },
-    { id: 'animation', label: 'Animação', icon: hasAnimations ? Play : Lock, disabled: !hasAnimations },
-    { id: 'settings', label: 'Config.', icon: Settings },
+    {
+      id: 'library',
+      label: 'Biblioteca',
+      icon: FolderOpen,
+      isActive: activeTab === 'library',
+      onPress: () => handleTabPress('library'),
+    },
+    {
+      id: 'files',
+      label: 'Arquivos',
+      icon: FileText,
+      isActive: activeTab === 'files',
+      onPress: () => handleTabPress('files'),
+    },
+    {
+      id: 'voice',
+      label: 'Voz',
+      icon: voiceActive ? Mic : MicOff,
+      isActive: voiceActive,
+      onPress: () => onToggleVoice?.(),
+    },
+    {
+      id: 'gestures',
+      label: 'Gestos',
+      icon: Hand,
+      isActive: gesturesActive,
+      onPress: () => onToggleGestures?.(),
+    },
+    {
+      id: 'components',
+      label: 'Componentes',
+      icon: Layers,
+      isActive: activeTab === 'components',
+      onPress: () => handleTabPress('components'),
+    },
   ];
+
+  const activeTabTitleMap: Record<Mobile3DTabId, string> = {
+    library: 'Biblioteca 3D',
+    files: 'Arquivos Vinculados',
+    components: 'Componentes 3D',
+    view: 'Visualizar & Câmera',
+    info: 'Informações Técnicas',
+    animation: 'Animações 3D',
+    settings: 'Configurações & Offline',
+  };
 
   // Landscape Side Panel Mode
   if (isLandscape) {
@@ -874,7 +1124,7 @@ export const Mobile3DHud: React.FC<Mobile3DHudProps> = ({
             <div className="pointer-events-auto w-[300px] sm:w-[340px] max-h-full overflow-y-auto rounded-2xl bg-[#101B2D]/95 border border-white/15 p-3 text-white shadow-2xl">
               <div className="flex items-center justify-between border-b border-white/10 pb-2 mb-2.5">
                 <span className="text-xs font-bold text-[#F28C28]">
-                  {navItems.find((n) => n.id === activeTab)?.label}
+                  {activeTabTitleMap[activeTab]}
                 </span>
                 <button
                   type="button"
@@ -896,17 +1146,13 @@ export const Mobile3DHud: React.FC<Mobile3DHudProps> = ({
           >
             {navItems.map((item) => {
               const Icon = item.icon;
-              const isActive = activeTab === item.id;
               return (
                 <button
                   key={item.id}
                   type="button"
-                  aria-disabled={item.disabled}
-                  onClick={() => handleTabPress(item.id)}
+                  onClick={item.onPress}
                   className={`min-h-[48px] min-w-[56px] px-1.5 py-1 rounded-xl flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold cursor-pointer ${
-                    item.disabled
-                      ? 'opacity-45 text-slate-400 bg-[#1B2738]/40'
-                      : isActive
+                    item.isActive
                       ? 'bg-[#F28C28] text-[#101B2D]'
                       : 'text-slate-200 hover:bg-[#1B2738]'
                   }`}
@@ -1019,7 +1265,7 @@ export const Mobile3DHud: React.FC<Mobile3DHudProps> = ({
           <div className="pointer-events-auto border-b border-white/10 bg-[#101B2D] px-3 pt-2.5 pb-3 max-h-[34dvh] overflow-y-auto">
             <div className="flex items-center justify-between mb-2">
               <span className="text-xs font-bold text-[#F28C28]">
-                {navItems.find((n) => n.id === activeTab)?.label}
+                {activeTabTitleMap[activeTab]}
               </span>
               <button
                 type="button"
@@ -1039,17 +1285,13 @@ export const Mobile3DHud: React.FC<Mobile3DHudProps> = ({
         <nav aria-label="Menu 3D Mobile" className="pointer-events-auto grid grid-cols-5 gap-1 p-1.5">
           {navItems.map((item) => {
             const Icon = item.icon;
-            const isActive = activeTab === item.id;
             return (
               <button
                 key={item.id}
                 type="button"
-                aria-disabled={item.disabled}
-                onClick={() => handleTabPress(item.id)}
+                onClick={item.onPress}
                 className={`min-h-[48px] min-w-[48px] px-1 py-1 rounded-xl flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer transition-colors ${
-                  item.disabled
-                    ? 'opacity-45 text-slate-400 bg-[#1B2738]/40'
-                    : isActive
+                  item.isActive
                     ? 'bg-[#F28C28] text-[#101B2D]'
                     : 'text-slate-200 hover:bg-[#1B2738]'
                 }`}

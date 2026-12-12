@@ -6,6 +6,7 @@ import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { STLLoader } from 'three/addons/loaders/STLLoader.js';
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
@@ -16,18 +17,23 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  Box,
   Camera,
   ChevronDown,
   ChevronUp,
   Download,
   Eye,
   EyeOff,
+  FileText,
+  FolderOpen,
   Gamepad2,
   Hand,
   Image as ImageIcon,
   ImagePlus,
   Layers,
   Maximize2,
+  Mic,
+  MicOff,
   Minimize2,
   MousePointerClick,
   Pause,
@@ -57,6 +63,7 @@ import {
   Scene3DImageItem,
   Scene3DImagePlacement,
   TrainingWorkspaceMode,
+  UnifiedMediaViewerItem,
 } from '../types/mining';
 import { validateUploadedFile } from '../utils/security';
 import {
@@ -104,6 +111,15 @@ export interface Equipment3DViewerHandle {
   resetAll: () => void;
   exportAsGlb: () => Promise<void>;
   setExplode: (v: number) => void;
+  rotateLeft: () => void;
+  rotateRight: () => void;
+  applyPreset: (preset: CameraPresetId | 'side') => void;
+  zoomIn: () => void;
+  zoomOut: () => void;
+  centerCamera: () => void;
+  highlightPartByKeywords: (keywords: string[]) => boolean;
+  setComponentsDrawerOpen: (open: boolean) => void;
+  showInspectionPoints: () => void;
 }
 
 const INITIAL_ORBIT_TARGET: [number, number, number] = [0.4, 1.0, 0];
@@ -198,6 +214,17 @@ interface Equipment3DViewerProps {
   activeAppId?: string;
   offlineCachedIds?: Set<string>;
   onAssetCachedOffline?: (assetId: string) => void;
+  emptyScene?: boolean;
+  onOpenLibrary?: () => void;
+  onImport3DFile?: (file: File) => void;
+  onRemoveCurrentModel?: () => void;
+  onToggleVoice?: () => void;
+  voiceActive?: boolean;
+  voiceStatus?: string | null;
+  linkedEquipmentFiles?: UnifiedMediaViewerItem[];
+  onOpenMediaItem?: (item: UnifiedMediaViewerItem) => void;
+  onRequestComponentFiles?: (componentId: string) => void;
+  onSingleMeshChange?: (isSingleMesh: boolean) => void;
 }
 
 export type ImplementDragKey =
@@ -1488,6 +1515,8 @@ interface SceneRigProps {
   onWebglContextChange?: (lost: boolean) => void;
   onDoubleTapPart?: (componentId?: string) => void;
   activeAppId?: string;
+  emptyScene?: boolean;
+  onSingleMeshDetected?: (isSingleMesh: boolean) => void;
 }
 
 const MiningEquipmentScene: React.FC<SceneRigProps> = ({
@@ -1545,6 +1574,8 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
   onWebglContextChange,
   onDoubleTapPart,
   activeAppId,
+  emptyScene = false,
+  onSingleMeshDetected,
 }) => {
   const { gl, scene, camera, invalidate } = useThree();
   const rootGroupRef = useRef<THREE.Group | null>(null);
@@ -1886,7 +1917,15 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
       customPartLiftY: 0,
     };
 
+    if (emptyScene) {
+      publishDetectedParts([]);
+      onSingleMeshDetected?.(false);
+      invalidate();
+      return;
+    }
+
     if (!isCustomFileAsset) {
+      onSingleMeshDetected?.(false);
       const effectiveType: MiningModel3DType = activeAsset?.aiDetectedKind || modelType;
       const assembly = buildCompositeMiningAssembly(effectiveType, isSoftwareGl);
       container.add(assembly.group);
@@ -2047,11 +2086,12 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
 
           if (kind === 'glb' || kind === 'gltf') {
             const dracoLoader = new DRACOLoader();
-            dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.7/');
+            dracoLoader.setDecoderPath('/draco/');
             activeDracoLoader = dracoLoader;
 
             const loader = new GLTFLoader();
             loader.setDRACOLoader(dracoLoader);
+            loader.setMeshoptDecoder(MeshoptDecoder);
             loader.parse(
               buffer,
               '',
@@ -2090,6 +2130,7 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
                 partsRef.current = customParts;
                 handlesRef.current = customHandles;
                 publishDetectedParts(customParts);
+                onSingleMeshDetected?.(customParts.length <= 1);
                 applyVisualOverrides();
                 invalidate();
                 onCustomLoadState({ loading: false, progress: null, stage: '', error: null, hasAnim });
@@ -2102,7 +2143,7 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
                     loading: false,
                     progress: null,
                     stage: '',
-                    error: 'Não foi possível interpretar este arquivo GLB/GLTF. Verifique se as texturas estão embutidas (GLB único).',
+                    error: 'Não foi possível interpretar este arquivo GLB/GLTF. Verifique se o arquivo não está corrompido ou se as texturas estão embutidas (GLB único).',
                     hasAnim: false,
                   });
                 }
@@ -2131,6 +2172,7 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
             partsRef.current = customParts;
             handlesRef.current = customHandles;
             publishDetectedParts(customParts);
+            onSingleMeshDetected?.(customParts.length <= 1);
             applyVisualOverrides();
             invalidate();
             onCustomLoadState({ loading: false, progress: null, stage: '', error: null, hasAnim: false });
@@ -2163,6 +2205,7 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
             partsRef.current = customParts;
             handlesRef.current = customHandles;
             publishDetectedParts(customParts);
+            onSingleMeshDetected?.(customParts.length <= 1);
             applyVisualOverrides();
             invalidate();
             onCustomLoadState({ loading: false, progress: null, stage: '', error: null, hasAnim: false });
@@ -2220,6 +2263,7 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
     isCustomFileAsset,
     isSoftwareGl,
     loadRetryKey,
+    emptyScene,
   ]);
 
   // Real-Time R3F Frame Loop: Kinematics, AutoCycle, Exploded View, Smooth Camera Presets & On-Demand Invalidation
@@ -2736,6 +2780,17 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
   activeAppId,
   offlineCachedIds,
   onAssetCachedOffline,
+  emptyScene = false,
+  onOpenLibrary,
+  onImport3DFile,
+  onRemoveCurrentModel,
+  onToggleVoice,
+  voiceActive = false,
+  voiceStatus = null,
+  linkedEquipmentFiles = [],
+  onOpenMediaItem,
+  onRequestComponentFiles,
+  onSingleMeshChange,
 }) => {
   const effectiveInteractionSettings = interactionSettings || DEFAULT_INTERACTION_SETTINGS;
   const isSoftwareGl = useMemo(() => detectSoftwareWebGL(), []);
@@ -2799,6 +2854,9 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
   const [downloadingOfflineAsset, setDownloadingOfflineAsset] = useState(false);
   const [loadRetryKey, setLoadRetryKey] = useState(0);
   const [webglLost, setWebglLost] = useState(false);
+  const [isSingleMeshModel, setIsSingleMeshModel] = useState(false);
+  const [gesturesPaused, setGesturesPaused] = useState(false);
+  const gesturesPausedRef = useRef(false);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -2913,12 +2971,15 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
   latestWorkspaceModeRef.current = workspaceMode;
   const latestSettingsRef = useRef(effectiveInteractionSettings);
   latestSettingsRef.current = effectiveInteractionSettings;
+  const latestSelectedCompIdRef = useRef(selectedComponentId);
+  latestSelectedCompIdRef.current = selectedComponentId || selectedPart?.componentId;
   const gestureCallbacksRef = useRef({
     onSelectAnnotation,
     onSelectComponent,
     onUpdateAnnotationTransform,
     onGestureDetected,
     onRequestCloseContentWindow,
+    onRequestComponentFiles,
   });
   gestureCallbacksRef.current = {
     onSelectAnnotation,
@@ -2926,6 +2987,7 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
     onUpdateAnnotationTransform,
     onGestureDetected,
     onRequestCloseContentWindow,
+    onRequestComponentFiles,
   };
 
   const enterFullscreenOnly3D = (hideHud = true) => {
@@ -3029,6 +3091,8 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
       const ctx = gestureCanvasRef.current.getContext('2d');
       ctx?.clearRect(0, 0, gestureCanvasRef.current.width, gestureCanvasRef.current.height);
     }
+    gesturesPausedRef.current = false;
+    setGesturesPaused(false);
     setGesturesActive(false);
     setGestureLoading(false);
     setHandPointer(null);
@@ -3038,11 +3102,15 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
   useEffect(() => stopGestureCamera, []);
 
   // Real local MediaPipe HandLandmarker camera loop
-  const toggleHandGestureMode = async () => {
-    if (gesturesActive) {
+  const toggleHandGestureMode = async (overridePreferFront?: boolean) => {
+    const isFacingSwitch = typeof overridePreferFront === 'boolean';
+    if (gesturesActive && !isFacingSwitch) {
       stopGestureCamera();
       setGestureHudStatus('Controle 3D por gestos desativado.');
       return;
+    }
+    if (gesturesActive && isFacingSwitch) {
+      stopGestureCamera();
     }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       const errMsg =
@@ -3052,6 +3120,10 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
       return;
     }
 
+    const useFront = isFacingSwitch
+      ? overridePreferFront
+      : latestSettingsRef.current.preferFrontCamera;
+
     setGestureError(null);
     setGestureLoading(true);
     setGestureHudStatus('Iniciando detecção local de mãos...');
@@ -3059,7 +3131,7 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
-          facingMode: { ideal: latestSettingsRef.current.preferFrontCamera ? 'user' : 'environment' },
+          facingMode: { ideal: useFront ? 'user' : 'environment' },
           width: { ideal: 640 },
           height: { ideal: 480 },
         },
@@ -3084,17 +3156,26 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
         return;
       }
 
-      if (onChangeInteractionSettings && !latestSettingsRef.current.handTrackingEnabled) {
+      if (
+        onChangeInteractionSettings &&
+        (!latestSettingsRef.current.handTrackingEnabled ||
+          latestSettingsRef.current.preferFrontCamera !== useFront)
+      ) {
         onChangeInteractionSettings({
           ...latestSettingsRef.current,
           cameraEnabled: true,
           handTrackingEnabled: true,
+          preferFrontCamera: useFront,
         });
       }
 
+      gesturesPausedRef.current = false;
+      setGesturesPaused(false);
       setGestureLoading(false);
       setGesturesActive(true);
-      setGestureHudStatus('Gestos 3D ativos · Aponte ou faça pinça');
+      setGestureHudStatus(
+        'Gestos 3D ativos · Mova no eixo X p/ girar · Pinça seleciona · Palma aberta pausa'
+      );
 
       let lastVideoTime = -1;
       let prevPointer: { x: number; y: number } | null = null;
@@ -3106,6 +3187,8 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
       let lastDispatchedAt = 0;
       let lastHoveredAnnId: string | undefined;
       let lastDragSyncAt = 0;
+      let pinchHoldStartedAt = 0;
+      let pinchConfirmFired = false;
 
       const tick = () => {
         const video = gestureVideoRef.current;
@@ -3117,11 +3200,12 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
           try {
             const result = landmarker.detectForVideo(video, performance.now());
             const landmarksList = result?.landmarks || [];
+            const mirror = latestSettingsRef.current.preferFrontCamera;
 
             const analyzed = analyzeHandLandmarks(
               landmarksList,
               latestSettingsRef.current,
-              latestSettingsRef.current.preferFrontCamera
+              mirror
             );
 
             if (canvas) {
@@ -3132,12 +3216,22 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
               drawHandLandmarksOverlay(
                 canvas,
                 landmarksList,
-                latestSettingsRef.current.preferFrontCamera,
+                mirror,
                 Boolean(analyzed?.isPinching)
               );
             }
 
             if (analyzed && analyzed.handCount > 0) {
+              if (gesturesPausedRef.current) {
+                // Keep pointer hidden while paused via open palm
+                setHandPointer(null);
+                prevPointer = null;
+                prevTwoHandSpan = null;
+                prevTwoHandX = null;
+                gestureRafRef.current = requestAnimationFrame(tick);
+                return;
+              }
+
               setHandPointer({
                 x: analyzed.pointerX,
                 y: analyzed.pointerY,
@@ -3156,13 +3250,14 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
                 setHoveredAnnotationId(lastHoveredAnnId || null);
               }
 
-              // Two-hand zoom / camera orbit
+              // Two-hand zoom (hands apart = zoom out, closer = zoom in) + orbit
               if (analyzed.handCount >= 2 && analyzed.twoHandSpan !== null) {
                 if (prevTwoHandSpan !== null) {
                   const spanDelta = analyzed.twoHandSpan - prevTwoHandSpan;
                   if (Math.abs(spanDelta) > 0.008) {
                     cameraPresetRef.current = null;
                     zoomDeltaRef.current = -spanDelta * 18 * latestSettingsRef.current.moveSpeed;
+                    triggerInvalidate();
                   }
                 }
                 if (prevTwoHandX !== null) {
@@ -3171,6 +3266,7 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
                     cameraPresetRef.current = null;
                     orbitRotateDeltaRef.current.azimuth -=
                       xDelta * 4.2 * latestSettingsRef.current.rotateSpeed;
+                    triggerInvalidate();
                   }
                 }
                 prevTwoHandSpan = analyzed.twoHandSpan;
@@ -3180,7 +3276,23 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
                 prevTwoHandX = null;
               }
 
-              // Pinch drag movement (move selected unlocked annotation in Instructor mode OR orbit camera)
+              // Single-hand horizontal motion rotates model left/right smoothly
+              if (
+                analyzed.handCount === 1 &&
+                !analyzed.isPinching &&
+                !analyzed.isOpenPalm &&
+                prevPointer
+              ) {
+                const dx = analyzed.pointerX - prevPointer.x;
+                if (Math.abs(dx) > 0.0065) {
+                  cameraPresetRef.current = null;
+                  orbitRotateDeltaRef.current.azimuth -=
+                    dx * 3.8 * latestSettingsRef.current.rotateSpeed;
+                  triggerInvalidate();
+                }
+              }
+
+              // Pinch drag movement (move unlocked annotation in Instructor mode OR orbit camera)
               if (
                 (analyzed.detectedGesture === 'pinch_move' || analyzed.isPinching) &&
                 prevPointer
@@ -3220,14 +3332,36 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
                       dx * 3.8 * latestSettingsRef.current.rotateSpeed;
                     orbitRotateDeltaRef.current.polar -=
                       dy * 2.4 * latestSettingsRef.current.rotateSpeed;
+                    triggerInvalidate();
                   }
                 }
               }
 
               prevPointer = { x: analyzed.pointerX, y: analyzed.pointerY };
 
-              // Debounced discrete gesture confirmations
               const nowMs = Date.now();
+              // Sustained confirm pinch (>= 950ms) opens linked file inside app
+              if (analyzed.isPinching) {
+                if (pinchHoldStartedAt === 0) {
+                  pinchHoldStartedAt = nowMs;
+                  pinchConfirmFired = false;
+                } else if (!pinchConfirmFired && nowMs - pinchHoldStartedAt >= 950) {
+                  pinchConfirmFired = true;
+                  if (rayHit?.annotationId) {
+                    gestureCallbacksRef.current.onGestureDetected?.('open_content', rayHit.annotationId);
+                  } else if (rayHit?.componentId) {
+                    gestureCallbacksRef.current.onRequestComponentFiles?.(rayHit.componentId);
+                    gestureCallbacksRef.current.onGestureDetected?.('open_content', rayHit.componentId);
+                  } else if (latestSelectedCompIdRef.current) {
+                    gestureCallbacksRef.current.onRequestComponentFiles?.(latestSelectedCompIdRef.current);
+                  }
+                }
+              } else {
+                pinchHoldStartedAt = 0;
+                pinchConfirmFired = false;
+              }
+
+              // Debounced discrete gesture confirmations
               if (analyzed.detectedGesture !== stableGesture) {
                 stableGesture = analyzed.detectedGesture;
                 stableSince = nowMs;
@@ -3239,7 +3373,15 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
                 lastDispatchedGesture = analyzed.detectedGesture;
                 lastDispatchedAt = nowMs;
 
-                if (
+                if (analyzed.isOpenPalm || analyzed.detectedGesture === 'open_palm_close') {
+                  gesturesPausedRef.current = true;
+                  setGesturesPaused(true);
+                  setGestureHudStatus(
+                    'Gestos pausados (palma aberta). Clique em "Retomar Gestos" para continuar.'
+                  );
+                  gestureCallbacksRef.current.onRequestCloseContentWindow?.();
+                  gestureCallbacksRef.current.onGestureDetected?.('open_palm_close');
+                } else if (
                   analyzed.detectedGesture === 'pinch_select' ||
                   analyzed.detectedGesture === 'open_content'
                 ) {
@@ -3263,9 +3405,6 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
                   } else {
                     gestureCallbacksRef.current.onGestureDetected?.(analyzed.detectedGesture);
                   }
-                } else if (analyzed.detectedGesture === 'open_palm_close') {
-                  gestureCallbacksRef.current.onRequestCloseContentWindow?.();
-                  gestureCallbacksRef.current.onGestureDetected?.('open_palm_close');
                 } else {
                   gestureCallbacksRef.current.onGestureDetected?.(
                     analyzed.detectedGesture,
@@ -3274,19 +3413,25 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
                 }
               }
 
-              setGestureHudStatus(
-                analyzed.detectedGesture !== 'none'
-                  ? `Gesto: ${GESTURE_LABELS[analyzed.detectedGesture]}${
-                      rayHit?.annotationId ? ' (Objeto 3D em foco)' : ''
-                    }`
-                  : analyzed.hudMessage
-              );
+              if (!gesturesPausedRef.current) {
+                setGestureHudStatus(
+                  analyzed.detectedGesture !== 'none'
+                    ? `Gesto: ${GESTURE_LABELS[analyzed.detectedGesture]}${
+                        rayHit?.annotationId ? ' (Objeto 3D em foco)' : ''
+                      }`
+                    : analyzed.hudMessage
+                );
+              }
             } else {
               setHandPointer(null);
               prevPointer = null;
               prevTwoHandSpan = null;
               prevTwoHandX = null;
-              setGestureHudStatus('Nenhuma mão detectada — posicione a mão na câmera');
+              pinchHoldStartedAt = 0;
+              pinchConfirmFired = false;
+              if (!gesturesPausedRef.current) {
+                setGestureHudStatus('Nenhuma mão detectada — posicione a mão na câmera');
+              }
             }
           } catch {
             // Keep video frame alive cleanly on transient MediaPipe video-timestamp warnings
@@ -3307,6 +3452,26 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
           : 'Não foi possível iniciar a câmera para controle por gestos.';
       setGestureError(msg);
       onNotify?.(msg, 'error');
+    }
+  };
+
+  const switchGestureCameraFacing = () => {
+    const nextPreferFront = !latestSettingsRef.current.preferFrontCamera;
+    if (onChangeInteractionSettings) {
+      onChangeInteractionSettings({
+        ...latestSettingsRef.current,
+        preferFrontCamera: nextPreferFront,
+      });
+    }
+    if (gesturesActive) {
+      void toggleHandGestureMode(nextPreferFront);
+    } else {
+      onNotify?.(
+        nextPreferFront
+          ? 'Câmera de gestos definida para Frontal.'
+          : 'Câmera de gestos definida para Traseira.',
+        'info'
+      );
     }
   };
 
@@ -3674,6 +3839,57 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
       await exportGlbRef.current();
     },
     setExplode: (v: number) => updateExplode(v),
+    rotateLeft: () => {
+      cameraPresetRef.current = null;
+      orbitRotateDeltaRef.current.azimuth += 0.38;
+      triggerInvalidate();
+    },
+    rotateRight: () => {
+      cameraPresetRef.current = null;
+      orbitRotateDeltaRef.current.azimuth -= 0.38;
+      triggerInvalidate();
+    },
+    applyPreset: (preset: CameraPresetId | 'side') => applyCameraPreset(preset),
+    zoomIn: () => {
+      cameraPresetRef.current = null;
+      zoomDeltaRef.current = -1.1;
+      triggerInvalidate();
+    },
+    zoomOut: () => {
+      cameraPresetRef.current = null;
+      zoomDeltaRef.current = 1.1;
+      triggerInvalidate();
+    },
+    centerCamera: () => centerCamera(),
+    highlightPartByKeywords: (keywords: string[]) => {
+      const normalized = keywords.map((k) => k.toLowerCase());
+      const match = detectedParts.find((p) => {
+        const customName = componentsMeta?.[p.componentId]?.name || '';
+        const haystack = `${p.name} ${p.defaultSpec} ${p.componentId} ${customName}`.toLowerCase();
+        return normalized.some((kw) => haystack.includes(kw));
+      });
+      if (!match) return false;
+      const customMeta = componentsMeta?.[match.componentId];
+      setSelectedPart({
+        title: customMeta?.name || match.name,
+        spec: customMeta?.functionDesc || match.defaultSpec || 'Não cadastrado',
+        componentId: match.componentId,
+      });
+      onSelectComponent?.(match.componentId, match);
+      focusComponentRef.current?.(match.componentId);
+      triggerInvalidate();
+      return true;
+    },
+    setComponentsDrawerOpen: (open: boolean) => {
+      setMobileActiveTab(open ? 'components' : null);
+    },
+    showInspectionPoints: () => {
+      setMobileActiveTab('components');
+      if (annotations[0]) {
+        onSelectAnnotation?.(annotations[0]);
+      }
+      triggerInvalidate();
+    },
   }));
 
   useEffect(() => {
@@ -4111,6 +4327,11 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
                 onAssetCachedOffline?.(assetId);
               }}
               onWebglContextChange={setWebglLost}
+              emptyScene={emptyScene}
+              onSingleMeshDetected={(single) => {
+                setIsSingleMeshModel(single);
+                onSingleMeshChange?.(single);
+              }}
               onDoubleTapPart={(componentId) => {
                 if (componentId) {
                   focusComponentRef.current?.(componentId);
@@ -4231,17 +4452,104 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
         </div>
       )}
 
-      {/* Honest Gesture Status / Error HUD Toast (no backdrop-blur, no pulse animation) */}
+      {/* Empty Scene State — When default model removed or no model selected */}
+      {emptyScene && !loadingCustomModel && (
+        <div className="absolute inset-0 z-15 flex items-center justify-center p-4 pointer-events-none">
+          <div className="pointer-events-auto w-full max-w-md rounded-2xl bg-[#101B2D]/95 border border-[#F28C28]/50 p-5 text-center text-white shadow-2xl space-y-3">
+            <div className="w-12 h-12 rounded-xl bg-[#F28C28]/15 border border-[#F28C28]/40 text-[#F28C28] flex items-center justify-center mx-auto">
+              <Box className="w-6 h-6" />
+            </div>
+            <div>
+              <h3 className="text-sm font-bold text-white">Selecionar modelo 3D</h3>
+              <p className="text-xs text-slate-300 mt-1">
+                Nenhum modelo 3D ativo na tela. Selecione um arquivo da Biblioteca 3D independente ou importe um novo modelo (GLB, GLTF, OBJ ou STL). Os arquivos salvos permanecem preservados.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              {onOpenLibrary && (
+                <button
+                  type="button"
+                  onClick={onOpenLibrary}
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-[#F28C28] hover:bg-[#e07d1d] text-[#101B2D] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <FolderOpen className="w-4 h-4" />
+                  Abrir Biblioteca 3D
+                </button>
+              )}
+              {onImport3DFile && (
+                <label className="min-h-[44px] px-4 py-2 rounded-xl bg-[#1B2738] hover:bg-[#26364c] border border-white/15 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer">
+                  <Upload className="w-4 h-4 text-sky-400" />
+                  Importar GLB / GLTF / OBJ
+                  <input
+                    type="file"
+                    accept=".glb,.gltf,.obj,.stl"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = '';
+                      if (f) onImport3DFile(f);
+                    }}
+                  />
+                </label>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Single-Mesh Model Notice */}
+      {!emptyScene && isSingleMeshModel && !isMobile3D && !(isFullscreen3D && fullscreenHideHud) && (
+        <div className="absolute bottom-[17rem] left-3 z-10 max-w-sm rounded-lg bg-[#101B2D]/90 border border-amber-400/50 px-3 py-1.5 text-[11px] text-amber-200 flex items-center gap-2 shadow">
+          <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+          <span>Modelo de malha única — seleção individual de subcomponentes indisponível.</span>
+        </div>
+      )}
+
+      {/* Voice Command Live HUD Status */}
+      {(voiceActive || voiceStatus) && !(isFullscreen3D && fullscreenHideHud) && (
+        <div className="absolute top-12 left-1/2 -translate-x-1/2 z-20 max-w-[90%] rounded-lg px-3 py-1.5 text-[11px] font-bold border border-sky-400/60 bg-[#101B2D]/95 text-white shadow-md flex items-center gap-2">
+          <Mic className={`w-3.5 h-3.5 shrink-0 ${voiceActive ? 'text-emerald-400' : 'text-sky-400'}`} />
+          <span className="truncate">{voiceStatus || 'Voz 3D ativa'}</span>
+        </div>
+      )}
+
+      {/* Honest Gesture Status / Error HUD Toast */}
       {(gestureHudStatus || gestureError) && !(isFullscreen3D && fullscreenHideHud) && (
         <div
-          className={`absolute top-3 left-1/2 -translate-x-1/2 z-20 max-w-[90%] rounded-lg px-3 py-1.5 text-[11px] font-bold border shadow-md flex items-center gap-2 ${
+          className={`absolute top-3 left-1/2 -translate-x-1/2 z-20 max-w-[92%] rounded-lg px-3 py-1.5 text-[11px] font-bold border shadow-md flex flex-wrap items-center gap-2 ${
             gestureError
               ? 'bg-[#101B2D] border-red-500 text-red-300'
+              : gesturesPaused
+              ? 'bg-[#101B2D] border-amber-400 text-amber-200'
               : 'bg-[#101B2D] border-[#F28C28]/70 text-white'
           }`}
         >
           <Hand className="w-3.5 h-3.5 text-[#F28C28] shrink-0" />
-          <span className="truncate">{gestureError || gestureHudStatus}</span>
+          <span className="truncate max-w-[260px] sm:max-w-sm">{gestureError || gestureHudStatus}</span>
+          {gesturesActive && gesturesPaused && (
+            <button
+              type="button"
+              onClick={() => {
+                gesturesPausedRef.current = false;
+                setGesturesPaused(false);
+                setGestureHudStatus('Gestos 3D retomados · Aponte ou faça pinça');
+              }}
+              className="px-2 py-0.5 rounded bg-emerald-500 text-[#101B2D] text-[10px] font-bold cursor-pointer"
+            >
+              Retomar Gestos
+            </button>
+          )}
+          {gesturesActive && (
+            <button
+              type="button"
+              onClick={switchGestureCameraFacing}
+              title="Alternar câmera frontal/traseira"
+              className="px-2 py-0.5 rounded bg-[#202A36] hover:bg-[#2c3a4a] text-sky-300 text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+            >
+              <SwitchCamera className="w-3 h-3" />
+              {effectiveInteractionSettings.preferFrontCamera ? 'Frontal' : 'Traseira'}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -4486,11 +4794,13 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
           </label>
           <button
             type="button"
-            onClick={toggleHandGestureMode}
+            onClick={() => toggleHandGestureMode()}
             disabled={gestureLoading}
             className={`min-h-[34px] px-2.5 py-1 rounded-md text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer ${
               gesturesActive
-                ? 'bg-emerald-500 text-[#101B2D]'
+                ? gesturesPaused
+                  ? 'bg-amber-400 text-[#101B2D]'
+                  : 'bg-emerald-500 text-[#101B2D]'
                 : 'text-slate-200 hover:bg-[#202A36] border border-[#F28C28]/40'
             }`}
             title="Ativar controle 3D local por gestos das mãos via webcam"
@@ -4499,9 +4809,48 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
             {gestureLoading
               ? 'Iniciando Gestos...'
               : gesturesActive
-              ? 'Gestos 3D Ativos'
+              ? gesturesPaused
+                ? 'Gestos Pausados'
+                : 'Gestos 3D Ativos'
               : 'Controle 3D por Gestos'}
           </button>
+          {onToggleVoice && (
+            <button
+              type="button"
+              onClick={onToggleVoice}
+              className={`min-h-[34px] px-2.5 py-1 rounded-md text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer ${
+                voiceActive
+                  ? 'bg-sky-400 text-[#101B2D]'
+                  : 'text-slate-200 hover:bg-[#202A36] border border-sky-400/40'
+              }`}
+              title="Ativar ou desativar comandos de voz em Português"
+            >
+              {voiceActive ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5 text-sky-400" />}
+              {voiceActive ? 'Voz Ativa' : 'Voz 3D'}
+            </button>
+          )}
+          {onOpenLibrary && (
+            <button
+              type="button"
+              onClick={onOpenLibrary}
+              className="min-h-[34px] px-2.5 py-1 rounded-md text-[11px] font-bold inline-flex items-center gap-1 text-slate-200 hover:bg-[#202A36] border border-white/15 cursor-pointer"
+              title="Abrir Biblioteca 3D independente"
+            >
+              <FolderOpen className="w-3.5 h-3.5 text-[#F28C28]" />
+              Biblioteca 3D
+            </button>
+          )}
+          {onRemoveCurrentModel && !emptyScene && (
+            <button
+              type="button"
+              onClick={onRemoveCurrentModel}
+              className="min-h-[34px] px-2.5 py-1 rounded-md text-[11px] font-semibold inline-flex items-center gap-1 text-amber-300 hover:bg-red-950/60 border border-amber-500/30 cursor-pointer"
+              title="Remover modelo da tela principal sem excluir os arquivos salvos"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              Limpar Tela
+            </button>
+          )}
           {onOpenInteractionSettings && (
             <button
               type="button"
@@ -6392,6 +6741,26 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
           )}
           downloadingOffline={downloadingOfflineAsset}
           onDownloadOffline={handleDownloadOfflineAsset}
+          emptyScene={emptyScene}
+          isSingleMesh={isSingleMeshModel}
+          onOpenLibrary={onOpenLibrary}
+          onImport3DFile={onImport3DFile}
+          onRemoveCurrentModel={onRemoveCurrentModel}
+          voiceActive={voiceActive}
+          voiceStatus={voiceStatus}
+          onToggleVoice={onToggleVoice}
+          gesturesActive={gesturesActive}
+          gesturesPaused={gesturesPaused}
+          onToggleGestures={() => void toggleHandGestureMode()}
+          onResumeGestures={() => {
+            gesturesPausedRef.current = false;
+            setGesturesPaused(false);
+            setGestureHudStatus('Gestos 3D retomados · Aponte ou faça pinça');
+          }}
+          onSwitchGestureCamera={switchGestureCameraFacing}
+          preferFrontCamera={effectiveInteractionSettings.preferFrontCamera}
+          linkedFiles={linkedEquipmentFiles}
+          onOpenMediaItem={onOpenMediaItem}
         />
       )}
     </div>

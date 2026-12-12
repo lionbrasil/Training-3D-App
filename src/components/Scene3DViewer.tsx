@@ -4,6 +4,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import {
   AlertTriangle,
   Camera,
@@ -1416,10 +1417,11 @@ export const Scene3DViewer: React.FC<Scene3DViewerProps> = ({
       setLoadingProgress(5);
 
       const dracoLoader = new DRACOLoader();
-      dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.7/');
+      dracoLoader.setDecoderPath('/draco/');
 
       const gltfLoader = new GLTFLoader();
       gltfLoader.setDRACOLoader(dracoLoader);
+      gltfLoader.setMeshoptDecoder(MeshoptDecoder);
 
       gltfLoader.load(
         sourceUrl,
@@ -3908,6 +3910,8 @@ export const Scene3DViewer: React.FC<Scene3DViewerProps> = ({
           onToggleAutoOrbit={() => setAutoRotate((v) => !v)}
           qualityPreset={qualityPreset}
           isSoftwareGl={isSoftwareGlRef.current}
+          isSingleMesh={modelInfo.meshCount <= 1}
+          onImport3DFile={(file) => handleImportGlbFile(file)}
           onChangeQualityPreset={(preset) => setQualityPreset(preset)}
           offlineStatus={modelInfo.source === 'glb_url' ? 'online_only' : 'local_device'}
           offlineLabel={modelInfo.source === 'glb_url' ? 'Somente online' : 'Local no aparelho'}

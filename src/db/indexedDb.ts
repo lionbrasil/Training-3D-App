@@ -1,6 +1,8 @@
 import {
   AuditLogEntry,
   EquipmentModel,
+  LibraryModel3DRecord,
+  Model3DCategoryKey,
   SyncQueueItem,
   TechnicalCategory,
   TrainingContent,
@@ -13,7 +15,7 @@ import {
 } from '../constants/defaults';
 
 const DB_NAME = 'lion_mining_db';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const OPEN_TIMEOUT_MS = 3500;
 const TX_TIMEOUT_MS = 4500;
 
@@ -21,6 +23,7 @@ const STORES = {
   CONTENTS: 'contents',
   EQUIPMENT: 'equipment',
   CATEGORIES: 'categories',
+  MODELS_3D_LIBRARY: 'models3d',
   SYNC_QUEUE: 'syncQueue',
   AUDIT_LOGS: 'auditLogs',
   OFFLINE_CACHE: 'offlineCache',
@@ -42,6 +45,7 @@ export interface DatabaseInitResult {
   contents: TrainingContent[];
   equipment: EquipmentModel[];
   categories: TechnicalCategory[];
+  models3d: LibraryModel3DRecord[];
   syncQueue: SyncQueueItem[];
   auditLogs: AuditLogEntry[];
   meta: LibraryCacheMetadata | null;
@@ -192,6 +196,49 @@ function sanitizeAuditLogRecord(raw: unknown): AuditLogEntry | null {
   };
 }
 
+const VALID_MODEL_CATS = new Set<Model3DCategoryKey>([
+  'excavators',
+  'trucks',
+  'engines',
+  'hydraulic-systems',
+  'electrical-systems',
+  'general',
+]);
+
+export function sanitizeLibraryModel3DRecord(raw: unknown): LibraryModel3DRecord | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+  if (!id) return null;
+  const fmtRaw = typeof obj.format === 'string' ? obj.format.toLowerCase().trim() : 'glb';
+  const format: LibraryModel3DRecord['format'] =
+    fmtRaw === 'gltf' || fmtRaw === 'obj' || fmtRaw === 'stl' ? fmtRaw : 'glb';
+  const catRaw = typeof obj.category === 'string' ? (obj.category.trim() as Model3DCategoryKey) : 'general';
+  const category: Model3DCategoryKey = VALID_MODEL_CATS.has(catRaw) ? catRaw : 'general';
+  const now = new Date().toISOString();
+  return {
+    id,
+    name: typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : 'Modelo 3D',
+    category,
+    equipmentId: typeof obj.equipmentId === 'string' ? obj.equipmentId : undefined,
+    equipmentModel: typeof obj.equipmentModel === 'string' ? obj.equipmentModel : undefined,
+    format,
+    sizeBytes: typeof obj.sizeBytes === 'number' && Number.isFinite(obj.sizeBytes) ? obj.sizeBytes : 0,
+    fileName: typeof obj.fileName === 'string' ? obj.fileName : `${id}.${format}`,
+    fileServerUrl: typeof obj.fileServerUrl === 'string' ? obj.fileServerUrl : undefined,
+    fileDataUrl: typeof obj.fileDataUrl === 'string' ? obj.fileDataUrl : undefined,
+    thumbnailDataUrl: typeof obj.thumbnailDataUrl === 'string' ? obj.thumbnailDataUrl : undefined,
+    sha256: typeof obj.sha256 === 'string' ? obj.sha256 : undefined,
+    meshCount: typeof obj.meshCount === 'number' ? obj.meshCount : undefined,
+    isSingleMesh: typeof obj.isSingleMesh === 'boolean' ? obj.isSingleMesh : undefined,
+    version: typeof obj.version === 'number' && obj.version > 0 ? obj.version : 1,
+    offlineCached: Boolean(obj.offlineCached),
+    notes: typeof obj.notes === 'string' ? obj.notes : undefined,
+    createdAt: typeof obj.createdAt === 'string' && obj.createdAt ? obj.createdAt : now,
+    updatedAt: typeof obj.updatedAt === 'string' && obj.updatedAt ? obj.updatedAt : now,
+  };
+}
+
 export function resetIndexedDbConnection(): void {
   if (activeDbInstance) {
     try {
@@ -218,6 +265,11 @@ function ensureAllObjectStores(db: IDBDatabase): void {
   }
   if (!db.objectStoreNames.contains(STORES.CATEGORIES)) {
     db.createObjectStore(STORES.CATEGORIES, { keyPath: 'id' });
+  }
+  if (!db.objectStoreNames.contains(STORES.MODELS_3D_LIBRARY)) {
+    const store = db.createObjectStore(STORES.MODELS_3D_LIBRARY, { keyPath: 'id' });
+    store.createIndex('category', 'category', { unique: false });
+    store.createIndex('equipmentId', 'equipmentId', { unique: false });
   }
   if (!db.objectStoreNames.contains(STORES.SYNC_QUEUE)) {
     db.createObjectStore(STORES.SYNC_QUEUE, { keyPath: 'id' });
@@ -594,11 +646,12 @@ export async function initializeDatabase(): Promise<DatabaseInitResult> {
         : 'IndexedDB indisponível ou bloqueado; operando em cache de memória local.';
   }
 
-  const [rawContents, rawEquipment, rawCategories, rawSyncQueue, rawAuditLogs, meta] =
+  const [rawContents, rawEquipment, rawCategories, rawModels3d, rawSyncQueue, rawAuditLogs, meta] =
     await Promise.all([
       getAllFromStore<unknown>(STORES.CONTENTS),
       getAllFromStore<unknown>(STORES.EQUIPMENT),
       getAllFromStore<unknown>(STORES.CATEGORIES),
+      getAllFromStore<unknown>(STORES.MODELS_3D_LIBRARY),
       getAllFromStore<unknown>(STORES.SYNC_QUEUE),
       getAllFromStore<unknown>(STORES.AUDIT_LOGS),
       getLibraryCacheMeta(),
@@ -613,6 +666,9 @@ export async function initializeDatabase(): Promise<DatabaseInitResult> {
   let categories = rawCategories
     .map(sanitizeCategoryRecord)
     .filter((item): item is TechnicalCategory => item !== null);
+  let models3d = rawModels3d
+    .map(sanitizeLibraryModel3DRecord)
+    .filter((item): item is LibraryModel3DRecord => item !== null);
   const syncQueue = rawSyncQueue
     .map(sanitizeSyncQueueRecord)
     .filter((item): item is SyncQueueItem => item !== null);
@@ -632,6 +688,7 @@ export async function initializeDatabase(): Promise<DatabaseInitResult> {
   contents = dedupById(contents);
   equipment = dedupById(equipment);
   categories = dedupById(categories);
+  models3d = dedupById(models3d);
 
   if (categories.length === 0) {
     categories = INITIAL_CATEGORIES;
@@ -651,6 +708,7 @@ export async function initializeDatabase(): Promise<DatabaseInitResult> {
   for (const c of contents) getMemoryBucket(STORES.CONTENTS).set(c.id, c);
   for (const e of equipment) getMemoryBucket(STORES.EQUIPMENT).set(e.id, e);
   for (const cat of categories) getMemoryBucket(STORES.CATEGORIES).set(cat.id, cat);
+  for (const m of models3d) getMemoryBucket(STORES.MODELS_3D_LIBRARY).set(m.id, m);
   for (const q of syncQueue) getMemoryBucket(STORES.SYNC_QUEUE).set(q.id, q);
   for (const l of auditLogs) getMemoryBucket(STORES.AUDIT_LOGS).set(l.id, l);
 
@@ -660,6 +718,7 @@ export async function initializeDatabase(): Promise<DatabaseInitResult> {
       `${a.manufacturer} ${a.model}`.localeCompare(`${b.manufacturer} ${b.model}`)
     ),
     categories: categories.sort((a, b) => a.order - b.order),
+    models3d: models3d.sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0)),
     syncQueue,
     auditLogs: auditLogs.sort((a, b) => (Date.parse(b.timestamp) || 0) - (Date.parse(a.timestamp) || 0)),
     meta,
@@ -930,4 +989,29 @@ export async function getAllBinary3DAssetIdsLocal(): Promise<string[]> {
     },
     () => Array.from(getMemoryBucket(STORES.ASSETS_3D_BLOB).keys())
   );
+}
+
+export async function listLibraryModels3DLocal(): Promise<LibraryModel3DRecord[]> {
+  const raw = await getAllFromStore<unknown>(STORES.MODELS_3D_LIBRARY);
+  return raw
+    .map(sanitizeLibraryModel3DRecord)
+    .filter((item): item is LibraryModel3DRecord => item !== null)
+    .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
+}
+
+export async function saveLibraryModel3DLocal(record: LibraryModel3DRecord): Promise<void> {
+  const clean = sanitizeLibraryModel3DRecord(record);
+  if (!clean) return;
+  await putInStore(STORES.MODELS_3D_LIBRARY, clean);
+}
+
+export async function deleteLibraryModel3DLocal(id: string): Promise<void> {
+  await deleteFromStore(STORES.MODELS_3D_LIBRARY, id);
+}
+
+export async function replaceLibraryModels3DLocal(items: LibraryModel3DRecord[]): Promise<void> {
+  const clean = items
+    .map(sanitizeLibraryModel3DRecord)
+    .filter((m): m is LibraryModel3DRecord => m !== null);
+  await replaceStoreContents(STORES.MODELS_3D_LIBRARY, clean);
 }

@@ -19,6 +19,7 @@ import {
   Eye,
   FileSearch,
   FileText,
+  FolderOpen,
   GraduationCap,
   Hand,
   Image as ImageIcon,
@@ -26,6 +27,8 @@ import {
   Link2,
   MapPin,
   Maximize2,
+  Mic,
+  MicOff,
   Paperclip,
   Plus,
   QrCode,
@@ -48,6 +51,7 @@ import {
   EquipmentModel,
   EquipmentSpecFieldKey,
   GestureCommandType,
+  LibraryModel3DRecord,
   Model3DAsset,
   Model3DAttachedImage,
   Scene3DImageItem,
@@ -56,6 +60,7 @@ import {
   ScopedEquipmentDataSelection,
   TrainingContent,
   TrainingWorkspaceMode,
+  UnifiedMediaViewerItem,
   UserRole,
 } from '../types/mining';
 import {
@@ -97,9 +102,25 @@ import {
   parseProjectBackupJson,
 } from '../services/projectExportService';
 import { buildAppAssetUrl, getAuthBearerToken } from '../services/authService';
+import { Model3DLibraryModal } from './Model3DLibraryModal';
+import { InternalMediaViewerModal } from './InternalMediaViewerModal';
+import {
+  inferModel3DCategory,
+  listLibraryModels3D,
+  toEquipmentModel3DAsset,
+  uploadAndRegisterLibraryModel3D,
+} from '../services/model3dLibraryService';
+import {
+  createVoiceRecognitionController,
+  normalizeVoiceText,
+  VoiceCommandMatch,
+  VoiceRecognitionController,
+} from '../services/voiceCommandService';
 
 interface EquipmentDetailViewProps {
   equipment: EquipmentModel;
+  allEquipments?: EquipmentModel[];
+  onSelectEquipmentById?: (equipmentId: string) => void;
   contents: TrainingContent[];
   canCreate: boolean;
   canManageEquipment?: boolean;
@@ -195,6 +216,8 @@ function upload3DBinaryWithProgress(
 
 export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
   equipment,
+  allEquipments = [],
+  onSelectEquipmentById,
   contents,
   canCreate,
   canManageEquipment = false,
@@ -293,6 +316,12 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
   } | null>(null);
   const [pendingAction3D, setPendingAction3D] = useState<'fullscreen' | 'photo' | null>(null);
   const [scene3dLabOpen, setScene3dLabOpen] = useState(false);
+  const [libraryModalOpen, setLibraryModalOpen] = useState(false);
+  const [libraryModels, setLibraryModels] = useState<LibraryModel3DRecord[]>([]);
+  const [mediaViewerItem, setMediaViewerItem] = useState<UnifiedMediaViewerItem | null>(null);
+  const [voiceActive, setVoiceActive] = useState(false);
+  const [voiceStatus, setVoiceStatus] = useState<string | null>(null);
+  const voiceControllerRef = useRef<VoiceRecognitionController | null>(null);
 
   useEffect(() => {
     if (!canUseInstructorMode) {
@@ -331,10 +360,21 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
         if (active) setOffline3DCachedIds(new Set(ids));
       })
       .catch(() => undefined);
+    listLibraryModels3D()
+      .then((list) => {
+        if (active) setLibraryModels(list);
+      })
+      .catch(() => undefined);
     return () => {
       active = false;
     };
   }, [equipment.id, equipment.model3DAssets?.length]);
+
+  useEffect(() => {
+    return () => {
+      voiceControllerRef.current?.stop();
+    };
+  }, []);
 
   useEffect(() => {
     if (!pendingAction3D || viewMode !== '3d') return;
@@ -368,7 +408,7 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
     }
   }, [scopedEquipmentData]);
 
-  // Ensure default procedural 3D slot always exists in UI list, merged with saved model3DAssets
+  // Independent 3D assets list: only include procedural default if not excluded from main viewer
   const assetsList: Model3DAsset[] = useMemo(() => {
     const saved = equipment.model3DAssets || [];
     const filteredSaved = scopedEquipmentData
@@ -378,6 +418,9 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
             scopedEquipmentData.selected3DAssetIds.includes(a.id)
         )
       : saved;
+    if (equipment.hideDefaultProceduralModel) {
+      return filteredSaved.filter((a) => a.id !== DEFAULT_ASSET_ID);
+    }
     const hasDefault = filteredSaved.some((a) => a.id === DEFAULT_ASSET_ID);
     if (hasDefault) return filteredSaved;
     const defaultEntry: Model3DAsset = {
@@ -390,11 +433,15 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
     return [defaultEntry, ...filteredSaved];
   }, [equipment, scopedEquipmentData]);
 
-  const activeAssetId = equipment.active3DAssetId || assetsList[0]?.id || DEFAULT_ASSET_ID;
+  const activeAssetId =
+    equipment.active3DAssetId === ''
+      ? ''
+      : equipment.active3DAssetId || assetsList[0]?.id || '';
   const activeAsset = useMemo(
-    () => assetsList.find((a) => a.id === activeAssetId) || assetsList[0] || null,
+    () => (activeAssetId ? assetsList.find((a) => a.id === activeAssetId) || assetsList[0] || null : null),
     [assetsList, activeAssetId]
   );
+  const is3DStageEmpty = activeAsset === null;
 
   // Determine active texture shown on the 3D scene display board
   const effectiveTextureUrl = useMemo(() => {
@@ -481,16 +528,52 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
   const persistAssets = async (
     nextAssets: Model3DAsset[],
     nextActiveId: string,
-    auditAction: string
+    auditAction: string,
+    extraPatch?: Partial<EquipmentModel>
   ) => {
     if (!onUpdateEquipment) return;
     const updated: EquipmentModel = {
       ...equipment,
+      ...extraPatch,
       model3DAssets: nextAssets,
       active3DAssetId: nextActiveId,
       updatedAt: new Date().toISOString(),
     };
     await onUpdateEquipment(updated, auditAction);
+  };
+
+  const handleRemoveCurrentModelFromView = async () => {
+    const removingDefault = activeAsset?.id === DEFAULT_ASSET_ID;
+    await persistAssets(
+      assetsList,
+      '',
+      'Modelo 3D removido da visualização principal (arquivos preservados)',
+      removingDefault ? { hideDefaultProceduralModel: true } : undefined
+    );
+    setSelected3DHint(null);
+    setSelectedComponentId(null);
+    onNotify?.('Visualização 3D limpa. Todos os arquivos continuam salvos na Biblioteca 3D.', 'info');
+  };
+
+  const handleRestoreDefaultModel = async () => {
+    const hasDefault = assetsList.some((a) => a.id === DEFAULT_ASSET_ID);
+    const nextAssets = hasDefault
+      ? assetsList
+      : [
+          {
+            id: DEFAULT_ASSET_ID,
+            name: `Modelo 3D Padrão (${equipment.model})`,
+            sourceKind: 'procedural' as const,
+            attachedImages: [],
+            createdAt: new Date().toISOString(),
+          },
+          ...assetsList,
+        ];
+    await persistAssets(nextAssets, DEFAULT_ASSET_ID, 'Modelo 3D padrão restaurado', {
+      hideDefaultProceduralModel: false,
+    });
+    setViewMode('3d');
+    onNotify?.('Modelo 3D padrão restaurado na tela.', 'success');
   };
 
   const runAiForAttachment = async (params: {
@@ -617,12 +700,7 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
     await onUpdateEquipment(updated, auditAction || 'Projeto de treinamento 3D atualizado');
   };
 
-  // Insert a new 3D file (.glb, .gltf, .stl, .obj) up to 25 MB OR PDF/Image converted to 3D asset
-  const handleInsert3DFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-
+  const processUploaded3DFile = async (file: File) => {
     const lower = file.name.toLowerCase();
     const is3D = ['.glb', '.gltf', '.stl', '.obj'].some((ext) => lower.endsWith(ext));
     const isImg = file.type.startsWith('image/');
@@ -731,6 +809,18 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
 
       const nextAssets = [...assetsList, newAsset];
       await persistAssets(nextAssets, newId, `Arquivo 3D inserido: ${file.name}`);
+      if (is3D) {
+        uploadAndRegisterLibraryModel3D({
+          file,
+          name: newAsset.name,
+          category: inferModel3DCategory(`${equipment.category} ${equipment.model} ${file.name}`),
+          equipmentId: equipment.id,
+          equipmentModel: equipment.model,
+          existingModels: libraryModels,
+        })
+          .then((reg) => setLibraryModels((prev) => [reg, ...prev.filter((m) => m.id !== reg.id)]))
+          .catch(() => undefined);
+      }
       setUploadProgress(null);
       setViewMode('3d');
       if (isImg && dataUrl) setProjectedImageUrl(dataUrl);
@@ -752,6 +842,14 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
       setUploadProgress(null);
       onNotify?.(err instanceof Error ? err.message : 'Erro ao inserir arquivo 3D.', 'error');
     }
+  };
+
+  // Insert a new 3D file (.glb, .gltf, .stl, .obj) up to 25 MB OR PDF/Image converted to 3D asset
+  const handleInsert3DFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    await processUploaded3DFile(file);
   };
 
   // Attach image onto the currently selected 3D file & trigger AI 3D creation
@@ -800,10 +898,14 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
   };
 
   const handleRemove3DAsset = async (asset: Model3DAsset) => {
-    if (asset.id === DEFAULT_ASSET_ID) return;
+    if (asset.id === DEFAULT_ASSET_ID) {
+      await handleRemoveCurrentModelFromView();
+      setConfirmRemoveAssetId(null);
+      return;
+    }
     const nextAssets = assetsList.filter((a) => a.id !== asset.id);
     const nextActiveId =
-      activeAssetId === asset.id ? nextAssets[0]?.id || DEFAULT_ASSET_ID : activeAssetId;
+      activeAssetId === asset.id ? nextAssets[0]?.id || '' : activeAssetId;
     setConfirmRemoveAssetId(null);
     setProjectedImageUrl(null);
     await deleteBinary3DAssetLocal(asset.id);
@@ -891,6 +993,242 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
       assetsCount: custom3DAssets.length,
     };
   }, [allMachineContents, custom3DAssets.length]);
+
+  const linkedEquipmentFiles: UnifiedMediaViewerItem[] = useMemo(() => {
+    const items: UnifiedMediaViewerItem[] = [];
+    for (const comp of Object.values(trainingProject.components || {})) {
+      for (const att of comp.attachments || []) {
+        const mappedKind: UnifiedMediaViewerItem['kind'] =
+          att.kind === 'pdf' || att.mimeType === 'application/pdf'
+            ? 'pdf'
+            : att.kind === 'image' || att.mimeType?.startsWith('image/')
+            ? 'image'
+            : att.kind === 'video_operation' ||
+              att.kind === 'video_maintenance' ||
+              att.mimeType?.startsWith('video/')
+            ? 'video'
+            : att.url
+            ? 'link'
+            : 'document';
+        items.push({
+          id: `comp:${comp.componentId}:${att.id}`,
+          title: att.title,
+          kind: mappedKind,
+          url: att.url,
+          dataUrl: att.dataUrl,
+          mimeType: att.mimeType,
+          description: att.description,
+          componentId: comp.componentId,
+          sourceLabel: `Componente: ${comp.name}`,
+        });
+      }
+    }
+    for (const c of allMachineContents) {
+      for (const att of c.attachments || []) {
+        items.push({
+          id: `cnt:${c.id}:${att.id}`,
+          title: att.name || c.title,
+          kind:
+            att.kind === 'pdf'
+              ? 'pdf'
+              : att.kind === 'image'
+              ? 'image'
+              : att.kind === 'video'
+              ? 'video'
+              : 'document',
+          dataUrl: att.dataUrl,
+          mimeType: att.mimeType,
+          description: c.description,
+          sourceLabel: c.categoryName,
+        });
+      }
+      if (c.videoUrl) {
+        items.push({
+          id: `cnt:${c.id}:video`,
+          title: `${c.title} (Vídeo)`,
+          kind: 'video',
+          url: c.videoUrl,
+          description: c.description,
+          sourceLabel: c.categoryName,
+        });
+      }
+      if (c.url) {
+        items.push({
+          id: `cnt:${c.id}:url`,
+          title: c.title,
+          kind: /\.pdf(\?|#|$)/i.test(c.url) ? 'pdf' : 'link',
+          url: c.url,
+          description: c.description,
+          sourceLabel: c.categoryName,
+        });
+      }
+    }
+    for (const pdfAsset of directEquipmentPdfs) {
+      items.push({
+        id: `asset:${pdfAsset.id}`,
+        title: pdfAsset.name,
+        kind: 'pdf',
+        url: pdfAsset.fileServerUrl,
+        dataUrl: pdfAsset.fileDataUrl,
+        mimeType: 'application/pdf',
+        sourceLabel: 'Documento do Equipamento',
+      });
+    }
+    return items;
+  }, [trainingProject.components, allMachineContents, directEquipmentPdfs]);
+
+  const handleVoiceCommand = (match: VoiceCommandMatch) => {
+    setVoiceStatus(match.feedbackText);
+    if (!match.matched) {
+      onNotify?.(match.feedbackText, 'info');
+      return;
+    }
+    switch (match.action) {
+      case 'open_3d':
+        setMediaViewerItem(null);
+        setViewMode('3d');
+        break;
+      case 'select_equipment': {
+        const q = normalizeVoiceText(match.equipmentQuery || '');
+        const found = allEquipments.find((eq) =>
+          normalizeVoiceText(`${eq.manufacturer} ${eq.model}`).includes(q)
+        );
+        if (found && onSelectEquipmentById) {
+          onSelectEquipmentById(found.id);
+          onNotify?.(`Equipamento selecionado: ${found.manufacturer} ${found.model}`, 'success');
+        } else {
+          onNotify?.(`Equipamento "${match.equipmentQuery}" não encontrado.`, 'info');
+        }
+        break;
+      }
+      case 'rotate_left':
+        setViewMode('3d');
+        viewerRef.current?.rotateLeft();
+        break;
+      case 'rotate_right':
+        setViewMode('3d');
+        viewerRef.current?.rotateRight();
+        break;
+      case 'view_front':
+        setViewMode('3d');
+        viewerRef.current?.applyPreset('front');
+        break;
+      case 'view_side':
+        setViewMode('3d');
+        viewerRef.current?.applyPreset('right');
+        break;
+      case 'view_rear':
+        setViewMode('3d');
+        viewerRef.current?.applyPreset('back');
+        break;
+      case 'view_top':
+        setViewMode('3d');
+        viewerRef.current?.applyPreset('top');
+        break;
+      case 'zoom_in':
+        setViewMode('3d');
+        viewerRef.current?.zoomIn();
+        break;
+      case 'zoom_out':
+        setViewMode('3d');
+        viewerRef.current?.zoomOut();
+        break;
+      case 'center':
+        setViewMode('3d');
+        viewerRef.current?.centerCamera();
+        break;
+      case 'reset':
+        setXrayMode(false);
+        setExplodeValue(0);
+        viewerRef.current?.resetAll();
+        break;
+      case 'show_components':
+        setStudioTab('components');
+        setShowStudioPanel(true);
+        viewerRef.current?.setComponentsDrawerOpen(true);
+        break;
+      case 'hide_components':
+        setShowStudioPanel(false);
+        viewerRef.current?.setComponentsDrawerOpen(false);
+        break;
+      case 'highlight_engine':
+        viewerRef.current?.highlightPartByKeywords(['motor', 'engine', 'power', 'diesel']);
+        break;
+      case 'highlight_hydraulic_pump':
+        viewerRef.current?.highlightPartByKeywords(['bomba', 'pump', 'hidraul', 'hydraul']);
+        break;
+      case 'show_hydraulic_system':
+        viewerRef.current?.highlightPartByKeywords(['hidraul', 'hydraul', 'cilindro', 'cylinder', 'bomba']);
+        break;
+      case 'show_electrical_system':
+        viewerRef.current?.highlightPartByKeywords(['eletr', 'electr', 'painel', 'bateria', 'sensor', 'cabin']);
+        break;
+      case 'explode':
+        setExplodeValue(0.75);
+        viewerRef.current?.setExplode(0.75);
+        break;
+      case 'reassemble':
+        setExplodeValue(0);
+        viewerRef.current?.setExplode(0);
+        break;
+      case 'show_inspection_points':
+        setStudioTab('annotations');
+        setShowStudioPanel(true);
+        viewerRef.current?.showInspectionPoints();
+        break;
+      case 'open_manual': {
+        const target = linkedEquipmentFiles.find((f) => f.kind === 'pdf');
+        if (target) setMediaViewerItem(target);
+        else onNotify?.('Nenhum manual PDF vinculado a este equipamento.', 'info');
+        break;
+      }
+      case 'open_document': {
+        const target = linkedEquipmentFiles.find((f) => f.kind === 'pdf' || f.kind === 'document' || f.kind === 'image');
+        if (target) setMediaViewerItem(target);
+        else onNotify?.('Nenhum documento vinculado a este equipamento.', 'info');
+        break;
+      }
+      case 'open_video': {
+        const target = linkedEquipmentFiles.find((f) => f.kind === 'video');
+        if (target) setMediaViewerItem(target);
+        else onNotify?.('Nenhum vídeo vinculado a este equipamento.', 'info');
+        break;
+      }
+      case 'open_link': {
+        const target = linkedEquipmentFiles.find((f) => f.kind === 'link');
+        if (target) setMediaViewerItem(target);
+        else onNotify?.('Nenhum link externo vinculado a este equipamento.', 'info');
+        break;
+      }
+      case 'back_to_3d':
+        setMediaViewerItem(null);
+        setActiveContentObject(null);
+        setInspectionOpen(false);
+        setViewMode('3d');
+        break;
+    }
+  };
+
+  const handleToggleVoice = () => {
+    if (voiceActive) {
+      voiceControllerRef.current?.stop();
+      setVoiceActive(false);
+      setVoiceStatus('Comando de voz desativado.');
+      return;
+    }
+    const ctrl = createVoiceRecognitionController({
+      speakFeedback: false,
+      onCommand: (m) => handleVoiceCommand(m),
+      onInterim: (txt) => setVoiceStatus(`Ouvindo: "${txt}"`),
+      onStateChange: (active, status) => {
+        setVoiceActive(active);
+        setVoiceStatus(status);
+      },
+      onError: (msg) => onNotify?.(msg, 'error'),
+    });
+    voiceControllerRef.current = ctrl;
+    ctrl.start();
+  };
 
   const panelFilteredContents = useMemo(() => {
     const q = filesPanelSearch.trim().toLowerCase();
@@ -1230,6 +1568,28 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
 
                 <button
                   type="button"
+                  onClick={() => setLibraryModalOpen(true)}
+                  className="min-h-[36px] px-2.5 py-1.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer border bg-[#F28C28]/15 text-[#101B2D] dark:text-[#F28C28] border-[#F28C28]/50 hover:bg-[#F28C28]/25"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  Biblioteca 3D ({libraryModels.length})
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleToggleVoice}
+                  className={`min-h-[36px] px-2.5 py-1.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer border ${
+                    voiceActive
+                      ? 'bg-emerald-600 text-white border-emerald-400'
+                      : 'bg-slate-50 dark:bg-[#1B2738] text-slate-700 dark:text-[#E9EDF2] border-slate-200 dark:border-[#2A394E]'
+                  }`}
+                >
+                  {voiceActive ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
+                  {voiceActive ? 'Voz Ativa' : 'Comando de Voz'}
+                </button>
+
+                <button
+                  type="button"
                   onClick={() => setScene3dLabOpen(true)}
                   className="min-h-[36px] px-2.5 py-1.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer border bg-slate-50 dark:bg-[#1B2738] text-slate-700 dark:text-[#E9EDF2] border-slate-200 dark:border-[#2A394E] hover:border-[#F28C28]"
                 >
@@ -1409,6 +1769,26 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
               onSceneImagesChange={handleSceneImagesChange}
               onPhotoCaptured={(dataUrl) => setCapturedPhotoUrl(dataUrl)}
               onNotify={onNotify}
+              emptyScene={is3DStageEmpty}
+              onOpenLibrary={() => setLibraryModalOpen(true)}
+              onImport3DFile={(file) => {
+                processUploaded3DFile(file);
+              }}
+              onRemoveCurrentModel={handleRemoveCurrentModelFromView}
+              onToggleVoice={handleToggleVoice}
+              voiceActive={voiceActive}
+              voiceStatus={voiceStatus}
+              linkedEquipmentFiles={linkedEquipmentFiles}
+              onOpenMediaItem={(item) => setMediaViewerItem(item)}
+              onRequestComponentFiles={(compId) => {
+                setSelectedComponentId(compId);
+                const compMatch = linkedEquipmentFiles.find((f) => f.componentId === compId);
+                if (compMatch) {
+                  setMediaViewerItem(compMatch);
+                } else {
+                  setInspectionOpen(true);
+                }
+              }}
             />
             </ErrorBoundary>
           ) : showPhotoTab ? (
@@ -1551,6 +1931,16 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                {equipment.hideDefaultProceduralModel && (
+                  <button
+                    type="button"
+                    onClick={handleRestoreDefaultModel}
+                    className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-300 dark:border-[#2A394E] bg-slate-50 dark:bg-[#1B2738] text-[#101B2D] dark:text-[#E9EDF2] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RotateCcw className="w-4 h-4 text-[#F28C28]" />
+                    Restaurar Modelo Padrão
+                  </button>
+                )}
                 {show3DTab && (
                   <>
                     <button
@@ -3194,7 +3584,9 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
           component={selectedComponentInfo}
           metadata={trainingProject.components[selectedComponentInfo.componentId]}
           workspaceMode={workspaceMode}
+          libraryContents={allMachineContents}
           onClose={() => setInspectionOpen(false)}
+          onOpenMediaItem={(item) => setMediaViewerItem(item)}
           onSaveMetadata={(nextMeta) => {
             persistTrainingProject(
               {
@@ -3220,10 +3612,47 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
           setActiveContentObject(null);
           onOpenDetail(content);
         }}
+        onOpenMediaItem={(item) => setMediaViewerItem(item)}
         onFocusComponent={(cid) => {
           setSelectedComponentId(cid);
           viewerRef.current?.focusComponentById(cid);
         }}
+      />
+
+      <Model3DLibraryModal
+        isOpen={libraryModalOpen}
+        models={libraryModels}
+        equipments={allEquipments.length > 0 ? allEquipments : [equipment]}
+        currentEquipmentId={equipment.id}
+        activeModelId={activeAsset?.id}
+        canEditLibrary={canEditStudio}
+        onClose={() => setLibraryModalOpen(false)}
+        onSelectModel={(model) => {
+          const converted = toEquipmentModel3DAsset(model);
+          const merged = [converted, ...assetsList.filter((a) => a.id !== converted.id)];
+          persistAssets(merged, converted.id, `Modelo 3D trocado pela Biblioteca: ${model.name}`);
+          setViewMode('3d');
+          setLibraryModalOpen(false);
+          onNotify?.(`Modelo "${model.name}" exibido na tela 3D.`, 'success');
+        }}
+        onClearViewerModel={() => {
+          handleRemoveCurrentModelFromView();
+          setLibraryModalOpen(false);
+        }}
+        onModelsChanged={(nextModels) => {
+          setLibraryModels(nextModels);
+          if (activeAsset && activeAsset.id !== DEFAULT_ASSET_ID && !nextModels.some((m) => m.id === activeAsset.id)) {
+            const cleaned = assetsList.filter((a) => a.id !== activeAsset.id);
+            persistAssets(cleaned, cleaned[0]?.id || '', 'Modelo ativo removido da Biblioteca 3D');
+          }
+        }}
+        onNotify={(msg, type) => onNotify?.(msg, type)}
+      />
+
+      <InternalMediaViewerModal
+        item={mediaViewerItem}
+        returnLabel="Voltar ao Visualizador 3D"
+        onClose={() => setMediaViewerItem(null)}
       />
 
       {scene3dLabOpen && (

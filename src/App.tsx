@@ -3446,6 +3446,11 @@ export default function App() {
           selectedEquipment ? (
             <EquipmentDetailView
               equipment={selectedEquipment}
+              allEquipments={equipmentList}
+              onSelectEquipmentById={(eqId) => {
+                const found = equipmentList.find((item) => item.id === eqId);
+                if (found) setSelectedEquipment(found);
+              }}
               contents={scopedAuthorizedContents}
               canCreate={perms.canCreateContent}
               canManageEquipment={perms.canManageEquipment}

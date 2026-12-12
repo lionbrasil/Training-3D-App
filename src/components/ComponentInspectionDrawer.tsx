@@ -24,7 +24,9 @@ import {
   Component3DMetadata,
   ComponentAttachmentItem,
   ComponentAttachmentKind,
+  TrainingContent,
   TrainingWorkspaceMode,
+  UnifiedMediaViewerItem,
 } from '../types/mining';
 import { openExternalLinkSafely, validateSafeUrl, validateUploadedFile } from '../utils/security';
 
@@ -39,8 +41,10 @@ interface ComponentInspectionDrawerProps {
   component: DetectedComponentInfo | null;
   metadata?: Component3DMetadata;
   workspaceMode: TrainingWorkspaceMode;
+  libraryContents?: TrainingContent[];
   onClose: () => void;
   onSaveMetadata: (next: Component3DMetadata) => void;
+  onOpenMediaItem?: (item: UnifiedMediaViewerItem) => void;
   onNotify?: (msg: string, type?: 'success' | 'error' | 'info') => void;
 }
 
@@ -73,14 +77,19 @@ export const ComponentInspectionDrawer: React.FC<ComponentInspectionDrawerProps>
   component,
   metadata,
   workspaceMode,
+  libraryContents = [],
   onClose,
   onSaveMetadata,
+  onOpenMediaItem,
   onNotify,
 }) => {
   const isInstructor = workspaceMode === 'instructor';
   const [editingFields, setEditingFields] = useState(false);
   const [showAttachForm, setShowAttachForm] = useState(false);
   const [previewAttachment, setPreviewAttachment] = useState<ComponentAttachmentItem | null>(null);
+  const [selectedLibraryOption, setSelectedLibraryOption] = useState('');
+  const [linkedContentId, setLinkedContentId] = useState<string | undefined>(undefined);
+  const [linkedAttachmentId, setLinkedAttachmentId] = useState<string | undefined>(undefined);
 
   const [form, setForm] = useState<Component3DMetadata>({
     componentId: component?.componentId || '',
@@ -214,6 +223,8 @@ export const ComponentInspectionDrawer: React.FC<ComponentInspectionDrawerProps>
       fileName: attFileData?.fileName,
       mimeType: attFileData?.mimeType,
       fileSize: attFileData?.fileSize,
+      linkedContentId,
+      linkedAttachmentId,
       description: attDesc.trim() || undefined,
       addedAt: new Date().toISOString(),
     };
@@ -229,8 +240,150 @@ export const ComponentInspectionDrawer: React.FC<ComponentInspectionDrawerProps>
     setAttUrl('');
     setAttDesc('');
     setAttFileData(null);
+    setSelectedLibraryOption('');
+    setLinkedContentId(undefined);
+    setLinkedAttachmentId(undefined);
     setShowAttachForm(false);
     onNotify?.(`Conteúdo "${trimmedTitle}" vinculado ao componente!`, 'success');
+  };
+
+  const libraryLinkChoices = React.useMemo(() => {
+    const list: Array<{
+      key: string;
+      label: string;
+      title: string;
+      kind: ComponentAttachmentKind;
+      url?: string;
+      dataUrl?: string;
+      fileName?: string;
+      mimeType?: string;
+      fileSize?: number;
+      contentId: string;
+      attachmentId?: string;
+      description?: string;
+    }> = [];
+    for (const c of libraryContents) {
+      if (c.url) {
+        list.push({
+          key: `content:${c.id}:url`,
+          label: `${c.title} · Link (${c.categoryName})`,
+          title: c.title,
+          kind: c.categoryId === 'cat-hidraulica' ? 'hydraulic_diagram' : 'url',
+          url: c.url,
+          contentId: c.id,
+          description: c.description,
+        });
+      }
+      if (c.videoUrl) {
+        list.push({
+          key: `content:${c.id}:video`,
+          label: `${c.title} · Vídeo`,
+          title: `${c.title} (Vídeo)`,
+          kind: 'video_operation',
+          url: c.videoUrl,
+          contentId: c.id,
+          description: c.description,
+        });
+      }
+      for (const att of c.attachments || []) {
+        list.push({
+          key: `att:${c.id}:${att.id}`,
+          label: `${c.title} → ${att.name} (${att.kind.toUpperCase()})`,
+          title: att.name.replace(/\.[^.]+$/, '') || c.title,
+          kind:
+            att.kind === 'pdf'
+              ? 'pdf'
+              : att.kind === 'image'
+              ? 'image'
+              : att.kind === 'video'
+              ? 'video_maintenance'
+              : 'presentation',
+          dataUrl: att.dataUrl,
+          fileName: att.name,
+          mimeType: att.mimeType,
+          fileSize: att.size,
+          contentId: c.id,
+          attachmentId: att.id,
+          description: c.description,
+        });
+      }
+    }
+    return list;
+  }, [libraryContents]);
+
+  const handlePickLibraryOption = (key: string) => {
+    setSelectedLibraryOption(key);
+    const chosen = libraryLinkChoices.find((item) => item.key === key);
+    if (!chosen) {
+      setLinkedContentId(undefined);
+      setLinkedAttachmentId(undefined);
+      return;
+    }
+    setLinkedContentId(chosen.contentId);
+    setLinkedAttachmentId(chosen.attachmentId);
+    setAttTitle(chosen.title);
+    setAttKind(chosen.kind);
+    setAttUrl(chosen.url || '');
+    setAttDesc(chosen.description || '');
+    if (chosen.dataUrl && chosen.fileName) {
+      setAttFileData({
+        dataUrl: chosen.dataUrl,
+        fileName: chosen.fileName,
+        mimeType: chosen.mimeType || 'application/octet-stream',
+        fileSize: chosen.fileSize || 0,
+      });
+    } else {
+      setAttFileData(null);
+    }
+  };
+
+  const openAttachmentUnified = (att: ComponentAttachmentItem) => {
+    if (onOpenMediaItem) {
+      let resolvedUrl = att.url;
+      let resolvedDataUrl = att.dataUrl;
+      let resolvedMime = att.mimeType;
+      if (!resolvedDataUrl && !resolvedUrl && att.linkedContentId) {
+        const refContent = libraryContents.find((c) => c.id === att.linkedContentId);
+        const refAtt = att.linkedAttachmentId
+          ? refContent?.attachments?.find((a) => a.id === att.linkedAttachmentId)
+          : refContent?.attachments?.[0];
+        resolvedDataUrl = refAtt?.dataUrl;
+        resolvedMime = refAtt?.mimeType || resolvedMime;
+        resolvedUrl = refContent?.url || refContent?.videoUrl;
+      }
+      const mappedKind: UnifiedMediaViewerItem['kind'] =
+        att.kind === 'pdf' || resolvedMime === 'application/pdf'
+          ? 'pdf'
+          : att.kind === 'image' || resolvedMime?.startsWith('image/')
+          ? 'image'
+          : att.kind === 'video_operation' ||
+            att.kind === 'video_maintenance' ||
+            resolvedMime?.startsWith('video/')
+          ? 'video'
+          : resolvedUrl
+          ? 'link'
+          : 'document';
+
+      onOpenMediaItem({
+        id: att.id,
+        title: att.title,
+        kind: mappedKind,
+        url: resolvedUrl,
+        dataUrl: resolvedDataUrl,
+        mimeType: resolvedMime,
+        description: att.description,
+        componentId: component?.componentId,
+        sourceLabel: `Componente: ${form.name}`,
+      });
+      return;
+    }
+    if (att.dataUrl) {
+      setPreviewAttachment(att);
+      return;
+    }
+    if (att.url) {
+      openExternalLinkSafely(att.url);
+    }
   };
 
   const handleRemoveAttachment = (attId: string) => {
@@ -509,6 +662,26 @@ export const ComponentInspectionDrawer: React.FC<ComponentInspectionDrawerProps>
               </button>
             </div>
 
+            {libraryLinkChoices.length > 0 && (
+              <label className="space-y-1 text-xs block">
+                <span className="font-semibold text-[#101B2D] dark:text-[#E9EDF2] block">
+                  Reutilizar Arquivo/Link Existente da Biblioteca Técnica (sem reenviar)
+                </span>
+                <select
+                  value={selectedLibraryOption}
+                  onChange={(e) => handlePickLibraryOption(e.target.value)}
+                  className="w-full min-h-[40px] px-3 py-2 rounded-lg border border-slate-300 dark:border-[#2A394E] bg-white dark:bg-[#131E2E] text-[#101B2D] dark:text-[#E9EDF2]"
+                >
+                  <option value="">— Selecionar arquivo/link cadastrado ou enviar novo abaixo —</option>
+                  {libraryLinkChoices.map((opt) => (
+                    <option key={opt.key} value={opt.key}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
               <label className="space-y-1">
                 <span className="font-semibold text-[#101B2D] dark:text-[#E9EDF2] block">
@@ -662,30 +835,32 @@ export const ComponentInspectionDrawer: React.FC<ComponentInspectionDrawerProps>
                       {att.url && (
                         <button
                           type="button"
-                          onClick={() => openExternalLinkSafely(att.url!)}
+                          onClick={() => openAttachmentUnified(att)}
                           className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#101B2D] dark:bg-[#202A36] text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
                         >
                           <ExternalLink className="w-3 h-3 text-[#F28C28]" />
-                          Abrir Link
+                          Abrir no App
                         </button>
                       )}
-                      {att.dataUrl && (
+                      {(att.dataUrl || att.linkedContentId) && (
                         <>
                           <button
                             type="button"
-                            onClick={() => setPreviewAttachment(att)}
+                            onClick={() => openAttachmentUnified(att)}
                             className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#F28C28] text-[#101B2D] text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
                           >
                             Visualizar
                           </button>
-                          <a
-                            href={att.dataUrl}
-                            download={att.fileName || att.title}
-                            className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-[#2A394E] bg-white dark:bg-[#131E2E] text-[11px] font-semibold text-[#101B2D] dark:text-[#E9EDF2] inline-flex items-center gap-1"
-                          >
-                            <Download className="w-3 h-3" />
-                            Baixar
-                          </a>
+                          {att.dataUrl && (
+                            <a
+                              href={att.dataUrl}
+                              download={att.fileName || att.title}
+                              className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-[#2A394E] bg-white dark:bg-[#131E2E] text-[11px] font-semibold text-[#101B2D] dark:text-[#E9EDF2] inline-flex items-center gap-1"
+                            >
+                              <Download className="w-3 h-3" />
+                              Baixar
+                            </a>
+                          )}
                         </>
                       )}
                     </div>

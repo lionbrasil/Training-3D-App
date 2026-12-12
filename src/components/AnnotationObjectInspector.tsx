@@ -1048,6 +1048,7 @@ interface InteractiveObjectContentModalProps {
   linkedContents?: TrainingContent[];
   onClose: () => void;
   onOpenLinkedContent?: (content: TrainingContent) => void;
+  onOpenMediaItem?: (item: import('../types/mining').UnifiedMediaViewerItem) => void;
   onFocusComponent?: (componentId: string) => void;
 }
 
@@ -1056,6 +1057,7 @@ export const InteractiveObjectContentModal: React.FC<InteractiveObjectContentMod
   linkedContents = [],
   onClose,
   onOpenLinkedContent,
+  onOpenMediaItem,
   onFocusComponent,
 }) => {
   const [previewAttachment, setPreviewAttachment] = useState<AnnotationAttachmentItem | null>(
@@ -1073,6 +1075,33 @@ export const InteractiveObjectContentModal: React.FC<InteractiveObjectContentMod
         onOpenLinkedContent(matched);
         return;
       }
+    }
+    if (onOpenMediaItem && (att.dataUrl || att.url)) {
+      const safeCheck = att.url ? validateSafeUrl(att.url) : null;
+      const mappedKind: import('../types/mining').UnifiedMediaViewerItem['kind'] =
+        att.kind === 'pdf' || att.mimeType === 'application/pdf'
+          ? 'pdf'
+          : att.kind === 'image' || att.mimeType?.startsWith('image/')
+          ? 'image'
+          : att.kind === 'video_operation' ||
+            att.kind === 'video_maintenance' ||
+            att.mimeType?.startsWith('video/')
+          ? 'video'
+          : att.url
+          ? 'link'
+          : 'document';
+      onOpenMediaItem({
+        id: att.id,
+        title: att.title,
+        kind: mappedKind,
+        url: safeCheck?.valid && safeCheck.normalized ? safeCheck.normalized : att.url,
+        dataUrl: att.dataUrl,
+        mimeType: att.mimeType,
+        description: att.description,
+        componentId: annotation.componentId,
+        sourceLabel: annotation.text || annotation.name || 'Objeto 3D',
+      });
+      return;
     }
     if (att.dataUrl || (!att.url && att.description)) {
       setPreviewAttachment(att);

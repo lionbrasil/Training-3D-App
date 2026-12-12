@@ -25,17 +25,22 @@ export const GITHUB_DATA_PATHS = {
   CONTENTS: 'data/records/contents.json',
   CATEGORIES: 'data/records/categories.json',
   APPS: 'data/records/apps.json',
+  MODELS_3D: 'data/records/models3d.json',
   CHANGES_HISTORY: 'data/history/changes.json',
   BACKUP_INDEX: 'data/backups/backup-index.json',
 } as const;
 
 export const GITHUB_DATABASE_PATHS = {
   EQUIPAMENTOS: 'database/equipamentos.json',
+  EQUIPMENT: 'database/equipment.json',
   COMPONENTES: 'database/componentes.json',
   TREINAMENTOS: 'database/treinamentos.json',
   BIBLIOTECA_TECNICA: 'database/biblioteca_tecnica.json',
   DOCUMENTOS: 'database/documentos.json',
   CATEGORIAS: 'database/categorias.json',
+  CATEGORIES: 'database/categories.json',
+  MODELS: 'database/models.json',
+  USERS: 'database/users.json',
 } as const;
 
 const COLLECTION_TO_PATH: Record<GitHubCollectionName, string> = {
@@ -118,6 +123,85 @@ function sanitizeFolderSegment(raw: string, fallback = 'geral'): string {
     .replace(/[^A-Za-z0-9_.-]/g, '')
     .slice(0, 48);
   return cleaned || fallback;
+}
+
+type Model3DFolderCategory =
+  | 'excavators'
+  | 'trucks'
+  | 'engines'
+  | 'hydraulic-systems'
+  | 'electrical-systems';
+
+function resolveModel3DFolderCategory(rawCategory: string, rawType = ''): Model3DFolderCategory {
+  const hay = `${rawCategory} ${rawType}`.toLowerCase();
+  if (hay.includes('truck') || hay.includes('caminh') || hay.includes('haul')) {
+    return 'trucks';
+  }
+  if (hay.includes('engine') || hay.includes('motor') || hay.includes('diesel')) {
+    return 'engines';
+  }
+  if (hay.includes('hydraul') || hay.includes('hidraul')) {
+    return 'hydraulic-systems';
+  }
+  if (hay.includes('electr') || hay.includes('eletr')) {
+    return 'electrical-systems';
+  }
+  return 'excavators';
+}
+
+export function extractModelsCatalogEntries(
+  equipment: Record<string, unknown>[] = [],
+  standaloneModels: Record<string, unknown>[] = []
+): Record<string, unknown>[] {
+  const byId = new Map<string, Record<string, unknown>>();
+  for (const modelRec of standaloneModels) {
+    if (!modelRec || typeof modelRec !== 'object') continue;
+    const id = String(modelRec.id || '').trim();
+    if (!id) continue;
+    const folderCategory = resolveModel3DFolderCategory(
+      String(modelRec.category || ''),
+      String(modelRec.equipmentModel || '')
+    );
+    byId.set(id, {
+      ...modelRec,
+      id,
+      repoFolder: `models-3d/${folderCategory}`,
+      folderCategory,
+    });
+  }
+
+  for (const eq of equipment) {
+    if (!eq || typeof eq !== 'object') continue;
+    const eqId = String(eq.id || '');
+    const eqModel = String(eq.model || '');
+    const eqCategory = String(eq.category || '');
+    const assets = Array.isArray(eq.model3DAssets) ? (eq.model3DAssets as Record<string, unknown>[]) : [];
+    for (const asset of assets) {
+      if (!asset || typeof asset !== 'object') continue;
+      const sourceKind = String(asset.sourceKind || '');
+      if (sourceKind === 'procedural') continue;
+      const id = String(asset.id || '').trim();
+      if (!id || byId.has(id)) continue;
+      const folderCategory = resolveModel3DFolderCategory(eqCategory, `${eqModel} ${String(asset.name || '')}`);
+      byId.set(id, {
+        id,
+        name: String(asset.name || eqModel || id),
+        category: folderCategory,
+        folderCategory,
+        repoFolder: `models-3d/${folderCategory}`,
+        equipmentId: eqId,
+        equipmentModel: eqModel,
+        format: sourceKind || 'glb',
+        sizeBytes: Number(asset.fileSize || 0),
+        fileName: String(asset.fileName || ''),
+        fileServerUrl: typeof asset.fileServerUrl === 'string' ? asset.fileServerUrl : undefined,
+        createdAt: String(asset.createdAt || eq.updatedAt || ''),
+        updatedAt: String(eq.updatedAt || asset.createdAt || ''),
+      });
+    }
+  }
+
+  return Array.from(byId.values());
 }
 
 export function extractStructuredComponents(
@@ -698,6 +782,19 @@ export class GitHubStorageService {
     const equipment = Array.isArray(store.equipment) ? store.equipment : [];
     const contents = Array.isArray(store.contents) ? store.contents : [];
     const categories = Array.isArray(store.categories) ? store.categories : [];
+    const models3d = extractModelsCatalogEntries(
+      equipment,
+      Array.isArray(store.models3d) ? store.models3d : []
+    );
+    const usersSummary = Array.isArray(store.usersSummary)
+      ? store.usersSummary.map((u) => ({
+          id: String(u.id || ''),
+          name: String(u.name || 'Usuário'),
+          role: String(u.role || 'user'),
+          active: Boolean(u.active),
+          updatedAt: String(u.updatedAt || now),
+        }))
+      : [];
     const components = extractStructuredComponents(equipment);
     const documents = extractStructuredDocuments(contents, equipment);
     const counts = {
@@ -706,6 +803,7 @@ export class GitHubStorageService {
       trainings: contents.length,
       documents: documents.length,
       categories: categories.length,
+      models3d: models3d.length,
     };
 
     const entries: Array<{ path: string; payload: unknown; message: string }> = [
@@ -713,6 +811,11 @@ export class GitHubStorageService {
         path: GITHUB_DATABASE_PATHS.EQUIPAMENTOS,
         payload: { schemaVersion: 1, total: equipment.length, items: equipment },
         message: `[lion-mining] sync ${GITHUB_DATABASE_PATHS.EQUIPAMENTOS} (${equipment.length})`,
+      },
+      {
+        path: GITHUB_DATABASE_PATHS.EQUIPMENT,
+        payload: { schemaVersion: 2, total: equipment.length, items: equipment },
+        message: `[lion-mining] sync ${GITHUB_DATABASE_PATHS.EQUIPMENT} (${equipment.length})`,
       },
       {
         path: GITHUB_DATABASE_PATHS.COMPONENTES,
@@ -735,13 +838,36 @@ export class GitHubStorageService {
         message: `[lion-mining] sync ${GITHUB_DATABASE_PATHS.CATEGORIAS} (${categories.length})`,
       },
       {
+        path: GITHUB_DATABASE_PATHS.CATEGORIES,
+        payload: { schemaVersion: 2, total: categories.length, items: categories },
+        message: `[lion-mining] sync ${GITHUB_DATABASE_PATHS.CATEGORIES} (${categories.length})`,
+      },
+      {
+        path: GITHUB_DATABASE_PATHS.MODELS,
+        payload: { schemaVersion: 2, total: models3d.length, items: models3d },
+        message: `[lion-mining] sync ${GITHUB_DATABASE_PATHS.MODELS} (${models3d.length})`,
+      },
+      {
+        path: GITHUB_DATABASE_PATHS.USERS,
+        payload: { schemaVersion: 2, total: usersSummary.length, items: usersSummary },
+        message: `[lion-mining] sync ${GITHUB_DATABASE_PATHS.USERS} (${usersSummary.length})`,
+      },
+      {
         path: GITHUB_DATABASE_PATHS.BIBLIOTECA_TECNICA,
         payload: {
           appId: 'lion-mining-training',
-          schemaVersion: 2,
+          schemaVersion: 3,
           sourceOfTruth: 'github',
           counts,
           paths: GITHUB_DATABASE_PATHS,
+          modelFolders: [
+            'models-3d/excavators/',
+            'models-3d/trucks/',
+            'models-3d/engines/',
+            'models-3d/hydraulic-systems/',
+            'models-3d/electrical-systems/',
+          ],
+          assetFolders: ['thumbnails/', 'manuals/', 'documentation/'],
           equipmentFolders: equipment.map(
             (eq) => `equipamentos/${sanitizeFolderSegment(String(eq.model || eq.id || 'equipamento'))}/`
           ),
@@ -761,6 +887,64 @@ export class GitHubStorageService {
         message: `[lion-mining] sync ${GITHUB_DATABASE_PATHS.BIBLIOTECA_TECNICA}`,
       },
     ];
+
+    const modelFolders: Model3DFolderCategory[] = [
+      'excavators',
+      'trucks',
+      'engines',
+      'hydraulic-systems',
+      'electrical-systems',
+    ];
+    for (const folder of modelFolders) {
+      const items = models3d.filter((m) => String(m.folderCategory || '') === folder);
+      entries.push({
+        path: `models-3d/${folder}/index.json`,
+        payload: {
+          category: folder,
+          total: items.length,
+          items: items.map(({ thumbnailDataUrl: _dropThumb, ...meta }) => meta),
+          updatedAt: now,
+        },
+        message: `[lion-mining] sync models-3d/${folder}/index.json`,
+      });
+    }
+
+    entries.push({
+      path: 'thumbnails/index.json',
+      payload: {
+        total: models3d.filter((m) => Boolean(m.thumbnailDataUrl)).length,
+        items: models3d
+          .filter((m) => Boolean(m.thumbnailDataUrl))
+          .map((m) => ({
+            modelId: m.id,
+            name: m.name,
+            equipmentModel: m.equipmentModel,
+            updatedAt: m.updatedAt || now,
+          })),
+        updatedAt: now,
+      },
+      message: '[lion-mining] sync thumbnails/index.json',
+    });
+
+    entries.push({
+      path: 'manuals/index.json',
+      payload: {
+        total: documents.filter((d) => String(d.kind || '').includes('manual') || String(d.kind || '') === 'pdf').length,
+        items: documents.filter((d) => String(d.kind || '').includes('manual') || String(d.kind || '') === 'pdf'),
+        updatedAt: now,
+      },
+      message: '[lion-mining] sync manuals/index.json',
+    });
+
+    entries.push({
+      path: 'documentation/index.json',
+      payload: {
+        total: documents.length,
+        items: documents,
+        updatedAt: now,
+      },
+      message: '[lion-mining] sync documentation/index.json',
+    });
 
     for (const eq of equipment.slice(0, 40)) {
       const folderName = sanitizeFolderSegment(String(eq.model || eq.id || 'equipamento'));
@@ -1036,10 +1220,12 @@ export class GitHubStorageService {
       equipmentDoc,
       contentsDoc,
       categoriesDoc,
+      models3dDoc,
       appsDoc,
       dbEquipamentosDoc,
       dbTreinamentosDoc,
       dbCategoriasDoc,
+      dbModelsDoc,
       dbBibliotecaDoc,
     ] = await Promise.all([
       this.read<Record<string, unknown>>(GITHUB_DATA_PATHS.CONFIGURATION),
@@ -1049,6 +1235,7 @@ export class GitHubStorageService {
       this.read<{ items?: Record<string, unknown>[] }>(GITHUB_DATA_PATHS.EQUIPMENT),
       this.read<{ items?: Record<string, unknown>[] }>(GITHUB_DATA_PATHS.CONTENTS),
       this.read<{ items?: Record<string, unknown>[] }>(GITHUB_DATA_PATHS.CATEGORIES),
+      this.read<{ items?: Record<string, unknown>[] }>(GITHUB_DATA_PATHS.MODELS_3D),
       this.read<{
         items?: Record<string, unknown>[];
         accessLogs?: Record<string, unknown>[];
@@ -1056,6 +1243,7 @@ export class GitHubStorageService {
       this.read<{ items?: Record<string, unknown>[] }>(GITHUB_DATABASE_PATHS.EQUIPAMENTOS),
       this.read<{ items?: Record<string, unknown>[] }>(GITHUB_DATABASE_PATHS.TREINAMENTOS),
       this.read<{ items?: Record<string, unknown>[] }>(GITHUB_DATABASE_PATHS.CATEGORIAS),
+      this.read<{ items?: Record<string, unknown>[] }>(GITHUB_DATABASE_PATHS.MODELS),
       this.read<{ updatedAt?: string }>(GITHUB_DATABASE_PATHS.BIBLIOTECA_TECNICA),
     ]);
 
@@ -1063,12 +1251,14 @@ export class GitHubStorageService {
       equipmentDoc ||
         contentsDoc ||
         categoriesDoc ||
+        models3dDoc ||
         appsDoc ||
         config ||
         settings ||
         dbEquipamentosDoc ||
         dbTreinamentosDoc ||
         dbCategoriasDoc ||
+        dbModelsDoc ||
         dbBibliotecaDoc
     );
     if (!hasAnyData) {
@@ -1093,11 +1283,17 @@ export class GitHubStorageService {
       Array.isArray(dbCategoriasDoc?.items) ? dbCategoriasDoc.items : [],
       deletedEntries
     );
+    const mergedModels3d = mergeRecordArraysByTimestamp(
+      Array.isArray(models3dDoc?.items) ? models3dDoc.items : [],
+      Array.isArray(dbModelsDoc?.items) ? dbModelsDoc.items : [],
+      deletedEntries
+    );
 
     return {
       contents: mergedContents,
       equipment: mergedEquipment,
       categories: mergedCategories,
+      models3d: mergedModels3d,
       apps: Array.isArray(appsDoc?.items) ? appsDoc.items : [],
       appAccessLogs: Array.isArray(appsDoc?.accessLogs) ? appsDoc.accessLogs : [],
       auditLogs: [],
@@ -1135,6 +1331,11 @@ export class GitHubStorageService {
     const mergedCategories = mergeRecordArraysByTimestamp(
       remote?.categories || [],
       localStore.categories || [],
+      mergedTombstones
+    );
+    const mergedModels3d = mergeRecordArraysByTimestamp(
+      remote?.models3d || [],
+      localStore.models3d || [],
       mergedTombstones
     );
     const mergedApps = mergeRecordArraysByTimestamp(
@@ -1200,6 +1401,11 @@ export class GitHubStorageService {
       `[lion-mining] sync categories (${mergedCategories.length})`
     );
     await writeStep(
+      GITHUB_DATA_PATHS.MODELS_3D,
+      { items: mergedModels3d },
+      `[lion-mining] sync models3d (${mergedModels3d.length})`
+    );
+    await writeStep(
       GITHUB_DATA_PATHS.APPS,
       { items: mergedApps, accessLogs: mergedAccessLogs },
       `[lion-mining] sync apps (${mergedApps.length})`
@@ -1225,6 +1431,8 @@ export class GitHubStorageService {
       contents: mergedContents,
       equipment: mergedEquipment,
       categories: mergedCategories,
+      models3d: mergedModels3d,
+      usersSummary: localStore.usersSummary,
       apps: mergedApps,
       appAccessLogs: mergedAccessLogs,
       auditLogs: localStore.auditLogs || [],
@@ -1246,11 +1454,12 @@ export class GitHubStorageService {
         GITHUB_DATA_PATHS.METADATA,
         {
           appId: 'lion-mining-training',
-          schemaVersion: 2,
+          schemaVersion: 3,
           updatedAt: now,
           counts: {
             ...counts,
             apps: mergedApps.length,
+            models3d: mergedModels3d.length,
           },
         },
         '[lion-mining] update metadata snapshot'
@@ -1268,6 +1477,7 @@ export class GitHubStorageService {
       contents: mergedContents,
       equipment: mergedEquipment,
       categories: mergedCategories,
+      models3d: mergedModels3d,
       apps: mergedApps,
       appAccessLogs: mergedAccessLogs,
       auditLogs: localStore.auditLogs || [],

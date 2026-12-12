@@ -130,6 +130,7 @@ interface StoreData extends StoreSnapshotPayload {
   contents: Record<string, unknown>[];
   equipment: Record<string, unknown>[];
   categories: Record<string, unknown>[];
+  models3d: Record<string, unknown>[];
   auditLogs: Record<string, unknown>[];
   apps: Record<string, unknown>[];
   appAccessLogs: Record<string, unknown>[];
@@ -137,6 +138,21 @@ interface StoreData extends StoreSnapshotPayload {
   deletedIds: string[];
   deletedEntries: DeletedTombstone[];
   lastSyncedAt: string;
+}
+
+function getSafeUsersSummaryForGitHub(): Record<string, unknown>[] {
+  try {
+    const authStore = loadAuthStore();
+    return authStore.users.map((u) => ({
+      id: u.id,
+      name: u.name,
+      role: u.role,
+      active: Boolean(u.active),
+      updatedAt: u.updatedAt || u.createdAt,
+    }));
+  } catch {
+    return [];
+  }
 }
 
 function mergeDeletedEntries(
@@ -310,6 +326,7 @@ function ensureStore(): StoreData {
       contents: [],
       equipment: [],
       categories: [],
+      models3d: [],
       auditLogs: [],
       apps: [],
       appAccessLogs: [],
@@ -334,6 +351,7 @@ function ensureStore(): StoreData {
       contents: Array.isArray(parsed.contents) ? parsed.contents : [],
       equipment: Array.isArray(parsed.equipment) ? parsed.equipment : [],
       categories: Array.isArray(parsed.categories) ? parsed.categories : [],
+      models3d: Array.isArray(parsed.models3d) ? parsed.models3d : [],
       auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
       apps: cleanedApps,
       appAccessLogs: Array.isArray(parsed.appAccessLogs) ? parsed.appAccessLogs : [],
@@ -350,6 +368,7 @@ function ensureStore(): StoreData {
       contents: [],
       equipment: [],
       categories: [],
+      models3d: [],
       auditLogs: [],
       apps: [],
       appAccessLogs: [],
@@ -1164,7 +1183,7 @@ export function createApiApp(): express.Express {
     res.json({
       configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
       textModel: 'gemini-4-hydrogen',
-      imageModel: 'gemini-nano-banana-2.1',
+      imageModel: 'gemini-3.1-flash-lite-image',
     });
   });
 
@@ -1270,6 +1289,17 @@ export function createApiApp(): express.Express {
         }
         if (user.role === 'admin') {
           authorized = true;
+        } else if (user.role === 'instructor') {
+          const perms = getInstructorScope(user);
+          if (perms.allEquipmentAccess) {
+            authorized = true;
+          } else {
+            const allowedEq = store.equipment.filter((e) => perms.allowedEquipmentIds.includes(String(e.id || '')));
+            const allowedSet = new Set<string>();
+            collectAssetFilesFromValue(allowedEq, allowedSet);
+            collectAssetFilesFromValue(store.models3d, allowedSet);
+            authorized = allowedSet.has(safeName);
+          }
         } else {
           res.status(403).json({ error: 'Acesso direto negado: utilize o link exclusivo do aplicativo autorizado.' });
           return;
@@ -1832,6 +1862,7 @@ export function createApiApp(): express.Express {
       contents: mergeByTimestamp(local.contents, remote.contents || []),
       equipment: mergeByTimestamp(local.equipment, remote.equipment || []),
       categories: mergeByTimestamp(local.categories, remote.categories || []),
+      models3d: mergeByTimestamp(local.models3d || [], remote.models3d || []),
       apps: mergeByTimestamp(local.apps, remote.apps || []).map(sanitizeAppForClient),
       appAccessLogs:
         (remote.appAccessLogs || []).length > local.appAccessLogs.length
@@ -1982,6 +2013,164 @@ export function createApiApp(): express.Express {
       refreshedAt: new Date().toISOString(),
       ...buildScopedLibraryResponse(req.authUser!, loaded),
     });
+  });
+
+  // ============================================================================
+  // INDEPENDENT 3D MODEL LIBRARY CRUD ROUTES (Central Admin)
+  // ============================================================================
+  const VALID_3D_FORMATS = new Set(['glb', 'gltf', 'obj', 'stl']);
+
+  app.get('/api/models3d', requireCentralAccess, (_req, res) => {
+    const store = ensureStore();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, models: store.models3d });
+  });
+
+  app.post('/api/models3d', requireCentralAccess, (req, res) => {
+    try {
+      const body = stripDangerousKeys(req.body || {}) as Record<string, unknown>;
+      const name = typeof body.name === 'string' ? body.name.trim().slice(0, 120) : '';
+      const fileName = typeof body.fileName === 'string' ? sanitizeAssetFilename(body.fileName) : '';
+      const rawFmt = typeof body.format === 'string' ? body.format.toLowerCase().trim() : '';
+      if (!name || !fileName || !VALID_3D_FORMATS.has(rawFmt)) {
+        res.status(400).json({
+          error: 'Informe nome, arquivo e formato válido (glb, gltf, obj ou stl).',
+        });
+        return;
+      }
+
+      const store = ensureStore();
+      const sha256 = typeof body.sha256 === 'string' ? body.sha256.trim().slice(0, 128) : undefined;
+      const incomingEqId = typeof body.equipmentId === 'string' ? body.equipmentId.trim().slice(0, 100) : undefined;
+
+      if (sha256) {
+        const duplicate = store.models3d.find(
+          (m) => String(m.sha256 || '') === sha256 && (!incomingEqId || String(m.equipmentId || '') === incomingEqId)
+        );
+        if (duplicate) {
+          res.status(409).json({
+            error: `Modelo 3D duplicado já existe na biblioteca ("${String(duplicate.name || fileName)}").`,
+            existingModel: duplicate,
+          });
+          return;
+        }
+      }
+
+      const now = new Date().toISOString();
+      const id =
+        typeof body.id === 'string' && body.id.trim()
+          ? body.id.trim().slice(0, 100)
+          : `m3d-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+
+      const record: Record<string, unknown> = {
+        id,
+        name,
+        category: typeof body.category === 'string' ? body.category.trim().slice(0, 60) : 'general',
+        equipmentId: incomingEqId,
+        equipmentModel: typeof body.equipmentModel === 'string' ? body.equipmentModel.trim().slice(0, 120) : undefined,
+        format: rawFmt,
+        sizeBytes: typeof body.sizeBytes === 'number' && Number.isFinite(body.sizeBytes) ? body.sizeBytes : 0,
+        fileName,
+        fileServerUrl: typeof body.fileServerUrl === 'string' ? body.fileServerUrl.slice(0, 400) : undefined,
+        thumbnailDataUrl:
+          typeof body.thumbnailDataUrl === 'string' && body.thumbnailDataUrl.startsWith('data:image/')
+            ? body.thumbnailDataUrl.slice(0, 400_000)
+            : undefined,
+        sha256,
+        meshCount: typeof body.meshCount === 'number' ? body.meshCount : undefined,
+        isSingleMesh: typeof body.isSingleMesh === 'boolean' ? body.isSingleMesh : undefined,
+        version: typeof body.version === 'number' && body.version > 0 ? body.version : 1,
+        offlineCached: Boolean(body.offlineCached),
+        notes: typeof body.notes === 'string' ? body.notes.slice(0, 800) : undefined,
+        createdAt: typeof body.createdAt === 'string' ? body.createdAt : now,
+        updatedAt: now,
+      };
+
+      const existingIdx = store.models3d.findIndex((m) => String(m.id || '') === id);
+      if (existingIdx >= 0) {
+        store.models3d[existingIdx] = record;
+      } else {
+        store.models3d.unshift(record);
+      }
+      store.deletedEntries = store.deletedEntries.filter((d) => d.id !== id);
+      store.deletedIds = store.deletedEntries.map((d) => d.id);
+      writeStore(store);
+
+      if (githubStorageService.isConfigured()) {
+        githubStorageService
+          .syncStore({ ...store, usersSummary: getSafeUsersSummaryForGitHub() }, 'Biblioteca 3D')
+          .catch(() => {});
+      }
+
+      res.status(201).json({ ok: true, model: record });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Erro ao cadastrar modelo 3D.' });
+    }
+  });
+
+  app.put('/api/models3d/:id', requireCentralAccess, (req, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const store = ensureStore();
+      const idx = store.models3d.findIndex((m) => String(m.id || '') === id);
+      if (idx < 0) {
+        res.status(404).json({ error: 'Modelo 3D não encontrado na biblioteca.' });
+        return;
+      }
+      const existing = store.models3d[idx];
+      const patch = stripDangerousKeys(req.body || {}) as Record<string, unknown>;
+      const now = new Date().toISOString();
+      const updated: Record<string, unknown> = {
+        ...existing,
+        ...(typeof patch.name === 'string' && patch.name.trim() ? { name: patch.name.trim().slice(0, 120) } : {}),
+        ...(typeof patch.category === 'string' ? { category: patch.category.trim().slice(0, 60) } : {}),
+        ...(typeof patch.equipmentId === 'string' ? { equipmentId: patch.equipmentId.trim().slice(0, 100) } : {}),
+        ...(typeof patch.equipmentModel === 'string' ? { equipmentModel: patch.equipmentModel.trim().slice(0, 120) } : {}),
+        ...(typeof patch.notes === 'string' ? { notes: patch.notes.slice(0, 800) } : {}),
+        ...(typeof patch.offlineCached === 'boolean' ? { offlineCached: patch.offlineCached } : {}),
+        ...(typeof patch.meshCount === 'number' ? { meshCount: patch.meshCount } : {}),
+        ...(typeof patch.isSingleMesh === 'boolean' ? { isSingleMesh: patch.isSingleMesh } : {}),
+        ...(typeof patch.thumbnailDataUrl === 'string' && patch.thumbnailDataUrl.startsWith('data:image/')
+          ? { thumbnailDataUrl: patch.thumbnailDataUrl.slice(0, 400_000) }
+          : {}),
+        version: (typeof existing.version === 'number' ? existing.version : 1) + 1,
+        updatedAt: now,
+      };
+      store.models3d[idx] = updated;
+      writeStore(store);
+
+      if (githubStorageService.isConfigured()) {
+        githubStorageService
+          .syncStore({ ...store, usersSummary: getSafeUsersSummaryForGitHub() }, 'Atualização Biblioteca 3D')
+          .catch(() => {});
+      }
+
+      res.json({ ok: true, model: updated });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Erro ao atualizar modelo 3D.' });
+    }
+  });
+
+  app.delete('/api/models3d/:id', requireCentralAccess, (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const store = ensureStore();
+    const existing = store.models3d.find((m) => String(m.id || '') === id);
+    if (!existing) {
+      res.status(404).json({ error: 'Modelo 3D não encontrado.' });
+      return;
+    }
+    store.models3d = store.models3d.filter((m) => String(m.id || '') !== id);
+    store.deletedEntries = mergeDeletedEntries(store.deletedEntries, [id]);
+    store.deletedIds = store.deletedEntries.map((d) => d.id);
+    writeStore(store);
+
+    if (githubStorageService.isConfigured()) {
+      githubStorageService
+        .syncStore({ ...store, usersSummary: getSafeUsersSummaryForGitHub() }, 'Exclusão Biblioteca 3D')
+        .catch(() => {});
+    }
+
+    res.json({ ok: true, deletedId: id });
   });
 
   app.get('/api/apps', requireCentralAccess, (req: AuthenticatedRequest, res) => {
@@ -2449,6 +2638,7 @@ export function createApiApp(): express.Express {
         contents: Array.from(contentMap.values()),
         equipment: Array.from(eqMap.values()),
         categories: Array.from(catMap.values()),
+        models3d: store.models3d,
         auditLogs: mergedLogs,
         apps: store.apps,
         appAccessLogs: store.appAccessLogs,
@@ -2471,7 +2661,10 @@ export function createApiApp(): express.Express {
       };
       if (githubStorageService.isConfigured() && user.role === 'admin') {
         try {
-          const ghRes = await githubStorageService.syncStore(updated, 'Sincronização Plataforma');
+          const ghRes = await githubStorageService.syncStore(
+            { ...updated, usersSummary: getSafeUsersSummaryForGitHub() },
+            'Sincronização Plataforma'
+          );
           updated = {
             ...updated,
             ...ghRes.merged,
@@ -2552,7 +2745,10 @@ export function createApiApp(): express.Express {
     try {
       const store = ensureStore();
       const actor = typeof req.body?.actor === 'string' ? req.body.actor.slice(0, 80) : 'Administrador';
-      const result = await githubStorageService.initialize(store, actor);
+      const result = await githubStorageService.initialize(
+        { ...store, usersSummary: getSafeUsersSummaryForGitHub() },
+        actor
+      );
       res.json({ ok: true, ...result });
     } catch (err) {
       handleGitHubRouteError(res, err);
@@ -2563,7 +2759,10 @@ export function createApiApp(): express.Express {
     try {
       const store = ensureStore();
       const actor = typeof req.body?.actor === 'string' ? req.body.actor.slice(0, 80) : 'Sincronização Manual';
-      const result = await githubStorageService.syncStore(store, actor);
+      const result = await githubStorageService.syncStore(
+        { ...store, usersSummary: getSafeUsersSummaryForGitHub() },
+        actor
+      );
       const updatedStore: StoreData = {
         ...store,
         ...result.merged,
@@ -2801,6 +3000,7 @@ export function createApiApp(): express.Express {
         contents: Array.isArray(restoredPayload.contents) ? restoredPayload.contents : [],
         equipment: Array.isArray(restoredPayload.equipment) ? restoredPayload.equipment : [],
         categories: Array.isArray(restoredPayload.categories) ? restoredPayload.categories : [],
+        models3d: Array.isArray(restoredPayload.models3d) ? restoredPayload.models3d : currentStore.models3d,
         auditLogs: Array.isArray(restoredPayload.auditLogs) ? restoredPayload.auditLogs : currentStore.auditLogs,
         apps: Array.isArray(restoredPayload.apps) ? restoredPayload.apps : [],
         appAccessLogs: Array.isArray(restoredPayload.appAccessLogs) ? restoredPayload.appAccessLogs : [],
@@ -2895,7 +3095,7 @@ export function createApiApp(): express.Express {
       const response = await withGeminiRetryAndTimeout(
         () =>
           ai.models.generateContent({
-            model: 'gemini-nano-banana-2.1',
+            model: 'gemini-3.1-flash-lite-image',
             contents: { parts },
             config: {
               imageConfig: {
@@ -3087,7 +3287,7 @@ export function createApiApp(): express.Express {
             : 'High-precision isometric 3D CAD studio render of heavy mining equipment and hydraulic implements on dark navy #101B2D studio floor, brushed steel and industrial orange #F28C28 metallic finish, crisp bevels, dramatic rim lighting.',
       };
 
-      // Optional 3D studio render image via gemini-nano-banana-2.1
+      // Optional 3D studio render image via gemini-3.1-flash-lite-image
       let ai3DImageUrl: string | null = null;
       let imageError: string | null = null;
 
@@ -3118,7 +3318,7 @@ export function createApiApp(): express.Express {
         const imgResponse = await withGeminiRetryAndTimeout(
           () =>
             ai.models.generateContent({
-              model: 'gemini-nano-banana-2.1',
+              model: 'gemini-3.1-flash-lite-image',
               contents: { parts: imgParts },
               config: {
                 imageConfig: {

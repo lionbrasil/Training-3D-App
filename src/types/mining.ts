@@ -181,6 +181,49 @@ export interface Model3DAsset {
   createdAt: string;
 }
 
+export type Model3DCategoryKey =
+  | 'excavators'
+  | 'trucks'
+  | 'engines'
+  | 'hydraulic-systems'
+  | 'electrical-systems'
+  | 'general';
+
+export interface LibraryModel3DRecord {
+  id: string;
+  name: string;
+  category: Model3DCategoryKey;
+  equipmentId?: string;
+  equipmentModel?: string;
+  format: 'glb' | 'gltf' | 'obj' | 'stl';
+  sizeBytes: number;
+  fileName: string;
+  fileServerUrl?: string;
+  fileDataUrl?: string;
+  thumbnailDataUrl?: string;
+  sha256?: string;
+  meshCount?: number;
+  isSingleMesh?: boolean;
+  version: number;
+  offlineCached?: boolean;
+  notes?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UnifiedMediaViewerItem {
+  id?: string;
+  title: string;
+  subtitle?: string;
+  kind: 'pdf' | 'video' | 'image' | 'link' | 'document';
+  url?: string;
+  dataUrl?: string;
+  mimeType?: string;
+  description?: string;
+  componentId?: string;
+  sourceLabel?: string;
+}
+
 export type Scene3DImagePlacement = 'stand' | 'backdrop' | 'floor' | 'floating';
 
 export interface Scene3DImageItem {
@@ -219,6 +262,8 @@ export interface ComponentAttachmentItem {
   fileName?: string;
   mimeType?: string;
   fileSize?: number;
+  linkedContentId?: string;
+  linkedAttachmentId?: string;
   description?: string;
   addedAt: string;
 }
@@ -484,6 +529,7 @@ export interface EquipmentModel {
   hidden?: boolean;
   model3DAssets?: Model3DAsset[];
   active3DAssetId?: string;
+  hideDefaultProceduralModel?: boolean;
   scene3DImages?: Scene3DImageItem[];
   trainingProject?: Equipment3DTrainingProject;
 }

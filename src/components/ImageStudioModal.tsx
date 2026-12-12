@@ -89,7 +89,7 @@ export const ImageStudioModal: React.FC<ImageStudioModalProps> = ({
                 Estúdio de Ilustrações e Edição Técnica
               </h2>
               <p className="text-[11px] text-slate-300 dark:text-[#9FB0C7]">
-                Crie ou edite diagramas de equipamentos com comandos de texto (gemini-nano-banana-2.1).
+                Crie ou edite diagramas técnicos de equipamentos com comandos de texto via IA.
               </p>
             </div>
           </div>

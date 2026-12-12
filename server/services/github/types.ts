@@ -84,6 +84,8 @@ export interface StoreSnapshotPayload {
   contents: Record<string, unknown>[];
   equipment: Record<string, unknown>[];
   categories: Record<string, unknown>[];
+  models3d?: Record<string, unknown>[];
+  usersSummary?: Record<string, unknown>[];
   auditLogs: Record<string, unknown>[];
   apps: Record<string, unknown>[];
   appAccessLogs: Record<string, unknown>[];

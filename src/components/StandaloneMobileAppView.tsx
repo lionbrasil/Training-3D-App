@@ -44,6 +44,7 @@ import {
   ScopedAppPackage,
   TechnicalCategory,
   TrainingContent,
+  UnifiedMediaViewerItem,
   UserRole,
 } from '../types/mining';
 import {
@@ -54,7 +55,7 @@ import {
 } from '../services/scopedAppService';
 import { buildAppAssetUrl } from '../services/authService';
 import { HERO_MINING_IMAGE } from '../constants/defaults';
-import { openExternalLinkSafely, validateSafeUrl } from '../utils/security';
+import { validateSafeUrl } from '../utils/security';
 import {
   cacheAssetOffline,
   fetchUrlAsDataUrl,
@@ -73,6 +74,12 @@ import { InteractiveObjectContentModal } from './AnnotationObjectInspector';
 import { ensureHitachiEx1200PrototypeProject } from '../constants/ex1200Prototype';
 import { DEFAULT_INTERACTION_SETTINGS } from '../services/handTrackingService';
 import { useOnlineStatus, usePWAInstall } from './PWAInstallControl';
+import { InternalMediaViewerModal } from './InternalMediaViewerModal';
+import {
+  createVoiceRecognitionController,
+  VoiceCommandMatch,
+  VoiceRecognitionController,
+} from '../services/voiceCommandService';
 
 interface StandaloneMobileAppViewProps {
   pkg: ScopedAppPackage;
@@ -219,8 +226,18 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
   const [quizAnswers, setQuizAnswers] = useState<Record<string, number>>({});
   const [quizSubmitted, setQuizSubmitted] = useState(false);
   const [activeContentObject, setActiveContentObject] = useState<Annotation3DItem | null>(null);
+  const [mediaViewerItem, setMediaViewerItem] = useState<UnifiedMediaViewerItem | null>(null);
+  const [voiceActive, setVoiceActive] = useState(false);
+  const [voiceStatus, setVoiceStatus] = useState<string | null>(null);
+  const voiceControllerRef = useRef<VoiceRecognitionController | null>(null);
 
   const trackedRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      voiceControllerRef.current?.stop();
+    };
+  }, []);
 
   // Apply dedicated PWA manifest to <head>
   useEffect(() => {
@@ -388,6 +405,210 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
       null,
     [resources.model3DAssets, selected3DAssetId]
   );
+
+  const linkedEquipmentFiles: UnifiedMediaViewerItem[] = useMemo(() => {
+    const items: UnifiedMediaViewerItem[] = [];
+    for (const comp of Object.values(effectiveTrainingProject?.components || {})) {
+      for (const att of comp.attachments || []) {
+        items.push({
+          id: `comp:${comp.componentId}:${att.id}`,
+          title: att.title,
+          kind:
+            att.kind === 'pdf' || att.mimeType === 'application/pdf'
+              ? 'pdf'
+              : att.kind === 'image' || att.mimeType?.startsWith('image/')
+              ? 'image'
+              : att.kind === 'video_operation' || att.kind === 'video_maintenance'
+              ? 'video'
+              : att.url
+              ? 'link'
+              : 'document',
+          url: att.url,
+          dataUrl: att.dataUrl,
+          mimeType: att.mimeType,
+          description: att.description,
+          componentId: comp.componentId,
+          sourceLabel: `Componente: ${comp.name}`,
+        });
+      }
+    }
+    for (const c of resources.scopedContents) {
+      for (const att of c.attachments || []) {
+        items.push({
+          id: `cnt:${c.id}:${att.id}`,
+          title: att.name || c.title,
+          kind: att.kind === 'pdf' ? 'pdf' : att.kind === 'image' ? 'image' : att.kind === 'video' ? 'video' : 'document',
+          dataUrl: att.dataUrl,
+          mimeType: att.mimeType,
+          description: c.description,
+          sourceLabel: c.categoryName,
+        });
+      }
+      if (c.videoUrl) {
+        items.push({
+          id: `cnt:${c.id}:video`,
+          title: `${c.title} (Vídeo)`,
+          kind: 'video',
+          url: c.videoUrl,
+          description: c.description,
+          sourceLabel: c.categoryName,
+        });
+      }
+      if (c.url) {
+        items.push({
+          id: `cnt:${c.id}:url`,
+          title: c.title,
+          kind: /\.pdf(\?|#|$)/i.test(c.url) ? 'pdf' : 'link',
+          url: c.url,
+          description: c.description,
+          sourceLabel: c.categoryName,
+        });
+      }
+    }
+    for (const link of allLinksCombined) {
+      if (!items.some((i) => i.url === link.url)) {
+        items.push({
+          id: `link:${link.id}`,
+          title: link.title,
+          kind: 'link',
+          url: link.url,
+          sourceLabel: link.subtitle,
+        });
+      }
+    }
+    return items;
+  }, [effectiveTrainingProject?.components, resources.scopedContents, allLinksCombined]);
+
+  const handleStandaloneVoiceCommand = (match: VoiceCommandMatch) => {
+    setVoiceStatus(match.feedbackText);
+    if (!match.matched) {
+      onNotify(match.feedbackText, 'info');
+      return;
+    }
+    switch (match.action) {
+      case 'open_3d':
+        setMediaViewerItem(null);
+        setActiveSection('model3d');
+        break;
+      case 'rotate_left':
+        setActiveSection('model3d');
+        viewerRef.current?.rotateLeft();
+        break;
+      case 'rotate_right':
+        setActiveSection('model3d');
+        viewerRef.current?.rotateRight();
+        break;
+      case 'view_front':
+        viewerRef.current?.applyPreset('front');
+        break;
+      case 'view_side':
+        viewerRef.current?.applyPreset('right');
+        break;
+      case 'view_rear':
+        viewerRef.current?.applyPreset('back');
+        break;
+      case 'view_top':
+        viewerRef.current?.applyPreset('top');
+        break;
+      case 'zoom_in':
+        viewerRef.current?.zoomIn();
+        break;
+      case 'zoom_out':
+        viewerRef.current?.zoomOut();
+        break;
+      case 'center':
+        viewerRef.current?.centerCamera();
+        break;
+      case 'reset':
+        setXrayMode(false);
+        setExplodeValue(0);
+        viewerRef.current?.resetAll();
+        break;
+      case 'show_components':
+        viewerRef.current?.setComponentsDrawerOpen(true);
+        break;
+      case 'hide_components':
+        viewerRef.current?.setComponentsDrawerOpen(false);
+        break;
+      case 'highlight_engine':
+        viewerRef.current?.highlightPartByKeywords(['motor', 'engine', 'diesel']);
+        break;
+      case 'highlight_hydraulic_pump':
+        viewerRef.current?.highlightPartByKeywords(['bomba', 'pump', 'hidraul', 'hydraul']);
+        break;
+      case 'show_hydraulic_system':
+        viewerRef.current?.highlightPartByKeywords(['hidraul', 'hydraul', 'cilindro', 'bomba']);
+        break;
+      case 'show_electrical_system':
+        viewerRef.current?.highlightPartByKeywords(['eletr', 'electr', 'painel', 'sensor']);
+        break;
+      case 'explode':
+        setExplodeValue(0.75);
+        viewerRef.current?.setExplode(0.75);
+        break;
+      case 'reassemble':
+        setExplodeValue(0);
+        viewerRef.current?.setExplode(0);
+        break;
+      case 'show_inspection_points':
+        viewerRef.current?.showInspectionPoints();
+        break;
+      case 'open_manual': {
+        const target = linkedEquipmentFiles.find((f) => f.kind === 'pdf');
+        if (target) setMediaViewerItem(target);
+        else onNotify('Nenhum manual PDF disponível neste aplicativo.', 'info');
+        break;
+      }
+      case 'open_document': {
+        const target = linkedEquipmentFiles.find((f) => f.kind === 'pdf' || f.kind === 'document' || f.kind === 'image');
+        if (target) setMediaViewerItem(target);
+        else onNotify('Nenhum documento disponível neste aplicativo.', 'info');
+        break;
+      }
+      case 'open_video': {
+        const target = linkedEquipmentFiles.find((f) => f.kind === 'video');
+        if (target) setMediaViewerItem(target);
+        else onNotify('Nenhum vídeo disponível neste aplicativo.', 'info');
+        break;
+      }
+      case 'open_link': {
+        const target = linkedEquipmentFiles.find((f) => f.kind === 'link');
+        if (target) setMediaViewerItem(target);
+        else onNotify('Nenhum link externo disponível neste aplicativo.', 'info');
+        break;
+      }
+      case 'back_to_3d':
+        setMediaViewerItem(null);
+        setActiveContentObject(null);
+        setInspectionOpen(false);
+        setActiveSection('model3d');
+        break;
+      case 'select_equipment':
+        onNotify('Este aplicativo é exclusivo do equipamento selecionado.', 'info');
+        break;
+    }
+  };
+
+  const handleToggleVoice = () => {
+    if (voiceActive) {
+      voiceControllerRef.current?.stop();
+      setVoiceActive(false);
+      setVoiceStatus('Comando de voz desativado.');
+      return;
+    }
+    const ctrl = createVoiceRecognitionController({
+      speakFeedback: false,
+      onCommand: (m) => handleStandaloneVoiceCommand(m),
+      onInterim: (txt) => setVoiceStatus(`Ouvindo: "${txt}"`),
+      onStateChange: (active, status) => {
+        setVoiceActive(active);
+        setVoiceStatus(status);
+      },
+      onError: (msg) => onNotify(msg, 'error'),
+    });
+    voiceControllerRef.current = ctrl;
+    ctrl.start();
+  };
 
   const selectedComponentInfo = useMemo(
     () => detectedComponents.find((c) => c.componentId === selectedComponentId) || null,
@@ -988,6 +1209,20 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
                   onOpenInspectionForSelected={() => setInspectionOpen(true)}
                   onToggleXrayExternal={() => setXrayMode((v) => !v)}
                   onExplodeChangeExternal={setExplodeValue}
+                  onToggleVoice={handleToggleVoice}
+                  voiceActive={voiceActive}
+                  voiceStatus={voiceStatus}
+                  linkedEquipmentFiles={linkedEquipmentFiles}
+                  onOpenMediaItem={(item) => setMediaViewerItem(item)}
+                  onRequestComponentFiles={(compId) => {
+                    setSelectedComponentId(compId);
+                    const compMatch = linkedEquipmentFiles.find((f) => f.componentId === compId);
+                    if (compMatch) {
+                      setMediaViewerItem(compMatch);
+                    } else {
+                      setInspectionOpen(true);
+                    }
+                  }}
                   onNotify={onNotify}
                 />
               </ErrorBoundary>
@@ -1053,10 +1288,21 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
                           Peça: {att.componentName}
                         </p>
                       </div>
-                      {att.url && (
+                      {(att.url || att.dataUrl) && (
                         <button
                           type="button"
-                          onClick={() => openExternalLinkSafely(att.url!)}
+                          onClick={() =>
+                            setMediaViewerItem({
+                              id: att.id,
+                              title: att.title,
+                              kind: att.kind === 'pdf' ? 'pdf' : att.dataUrl?.startsWith('data:image/') ? 'image' : 'link',
+                              url: att.url,
+                              dataUrl: att.dataUrl,
+                              mimeType: att.mimeType,
+                              description: att.description,
+                              sourceLabel: `Peça: ${att.componentName}`,
+                            })
+                          }
                           className="min-h-[38px] px-3 rounded-lg bg-[#101B2D] text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer shrink-0"
                         >
                           <ExternalLink className="w-3.5 h-3.5 text-[#F28C28]" />
@@ -1134,7 +1380,19 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
                                 return;
                               }
                               if (check.valid && check.normalized) {
-                                openExternalLinkSafely(check.normalized);
+                                setMediaViewerItem({
+                                  id: `sec:${item.id}`,
+                                  title: item.title,
+                                  kind:
+                                    activeSection === 'videos'
+                                      ? 'video'
+                                      : /\.pdf(\?|#|$)/i.test(check.normalized)
+                                      ? 'pdf'
+                                      : 'link',
+                                  url: check.normalized,
+                                  description: item.description,
+                                  sourceLabel: item.categoryName,
+                                });
                               }
                             }}
                             className="min-h-[40px] px-3 rounded-xl bg-[#F28C28] hover:bg-[#e07d1d] text-[#101B2D] text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
@@ -1144,7 +1402,7 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
                             ) : (
                               <ExternalLink className="w-3.5 h-3.5" />
                             )}
-                            Acessar Link
+                            Abrir no App
                           </button>
                         )}
                       </div>
@@ -1341,7 +1599,13 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
                         }
                         const check = validateSafeUrl(link.url);
                         if (check.valid && check.normalized) {
-                          openExternalLinkSafely(check.normalized);
+                          setMediaViewerItem({
+                            id: link.id,
+                            title: link.title,
+                            kind: /\.pdf(\?|#|$)/i.test(check.normalized) ? 'pdf' : 'link',
+                            url: check.normalized,
+                            sourceLabel: link.subtitle,
+                          });
                         } else {
                           onNotify('URL inválida ou não autorizada.', 'error');
                         }
@@ -1349,7 +1613,7 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
                       className="min-h-[42px] px-4 rounded-xl bg-[#101B2D] hover:bg-[#202A36] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
                     >
                       <ExternalLink className="w-3.5 h-3.5 text-[#F28C28]" />
-                      Abrir URL
+                      Abrir no App
                     </button>
                   </div>
                 ))}
@@ -1598,7 +1862,9 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
           component={selectedComponentInfo}
           metadata={effectiveTrainingProject?.components?.[selectedComponentInfo.componentId]}
           workspaceMode={effectiveWorkspaceMode}
+          libraryContents={resources.scopedContents}
           onClose={() => setInspectionOpen(false)}
+          onOpenMediaItem={(item) => setMediaViewerItem(item)}
           onSaveMetadata={handleSaveComponentMetadata}
           onNotify={onNotify}
         />
@@ -1613,10 +1879,18 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
           setActiveContentObject(null);
           onOpenDetail(content);
         }}
+        onOpenMediaItem={(item) => setMediaViewerItem(item)}
         onFocusComponent={(cid) => {
           setSelectedComponentId(cid);
           viewerRef.current?.focusComponentById(cid);
         }}
+      />
+
+      <InternalMediaViewerModal
+        item={mediaViewerItem}
+        appId={pkg.id}
+        returnLabel="Voltar ao Visualizador 3D"
+        onClose={() => setMediaViewerItem(null)}
       />
 
       {/* Install PWA Instructions Modal */}

@@ -54,6 +54,10 @@ const ALLOWED_REPO_ROOT_PREFIXES = [
   'equipamentos',
   'treinamentos',
   'documentos',
+  'models-3d',
+  'thumbnails',
+  'manuals',
+  'documentation',
 ] as const;
 
 export function normalizeRepoFilePath(rawPath: string): string {

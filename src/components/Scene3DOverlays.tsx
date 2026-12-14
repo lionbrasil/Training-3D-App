@@ -319,6 +319,7 @@ const AnchoredAnnotationNode: React.FC<AnchoredAnnotationNodeProps> = ({
   const groupRef = useRef<THREE.Group | null>(null);
   const pulseRingRef = useRef<THREE.Mesh | null>(null);
   const draggingRef = useRef(false);
+  const pointerDownRef = useRef<{ x: number; y: number; at: number; pointerId: number } | null>(null);
 
   const color = ann.color || '#F28C28';
   const size = THREE.MathUtils.clamp(ann.size || 1, 0.35, 3);
@@ -428,9 +429,31 @@ const AnchoredAnnotationNode: React.FC<AnchoredAnnotationNodeProps> = ({
         position={ann.position}
         rotation={rot}
         scale={[sx, sy, sz]}
-        onClick={(e) => {
+        onPointerDown={(e) => {
+          if (e.nativeEvent.pointerType === 'mouse' && e.nativeEvent.button !== 0) return;
+          pointerDownRef.current = {
+            x: e.nativeEvent.clientX,
+            y: e.nativeEvent.clientY,
+            at: performance.now(),
+            pointerId: e.nativeEvent.pointerId,
+          };
+        }}
+        onPointerUp={(e) => {
+          if (e.nativeEvent.pointerType === 'mouse' && e.nativeEvent.button !== 0) return;
+          const start = pointerDownRef.current;
+          pointerDownRef.current = null;
+          if (!start || start.pointerId !== e.nativeEvent.pointerId) return;
+          const moveDist = Math.hypot(e.nativeEvent.clientX - start.x, e.nativeEvent.clientY - start.y);
+          const elapsed = performance.now() - start.at;
+          if (moveDist > 8 || elapsed > 650) return;
           e.stopPropagation();
           onSelectAnnotation?.(ann);
+        }}
+        onPointerCancel={() => {
+          pointerDownRef.current = null;
+        }}
+        onClick={(e) => {
+          e.stopPropagation();
         }}
       >
         {/* Selection / Hover Spatial Highlight Ring */}
@@ -1077,7 +1100,12 @@ export const Scenario3DEnvironment: React.FC<{
   return (
     <group>
       {/* Colored Floor Plane for Scenario */}
-      <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.005, 0]} receiveShadow>
+      <mesh
+        rotation={[-Math.PI / 2, 0, 0]}
+        position={[0, -0.005, 0]}
+        receiveShadow
+        userData={{ nonInteractiveStage: true }}
+      >
         <planeGeometry args={[54, 54]} />
         <meshStandardMaterial color={floorColor} roughness={0.9} metalness={0.08} />
       </mesh>

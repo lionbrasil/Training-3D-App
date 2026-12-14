@@ -1155,7 +1155,7 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
     hasModel3D: !scopedEquipmentData || scopedEquipmentData.include3DModel,
     canAccessComponents: true,
     onSelectComponent: (cid, openInsp) => {
-      openComponentInsideSidePanel(cid);
+      openComponentInsideSidePanel(cid, { autoPlayFirst: true });
       if (openInsp) setInspectionOpen(true);
     },
     onOpen3D: () => {
@@ -1706,7 +1706,9 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
               panelOpen={inspectionOpen}
               activeMediaItem={sideMediaItem}
               onSelectMediaItem={setSideMediaItem}
-              onSelectComponent={(cid) => openComponentInsideSidePanel(cid)}
+              onSelectComponent={(cid) =>
+                openComponentInsideSidePanel(cid, { autoPlayFirst: true })
+              }
               onSaveComponentMeta={(nextMeta) => {
                 persistTrainingProject(
                   {
@@ -1778,7 +1780,10 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
                     onPartSelected={(partTitle) => setSelected3DHint(partTitle)}
                     onComponentsDetected={setDetectedComponents}
                     onSelectComponent={(cid, meta) => {
-                      openComponentInsideSidePanel(cid, { fallbackName: meta?.name });
+                      openComponentInsideSidePanel(cid, {
+                        autoPlayFirst: true,
+                        fallbackName: meta?.name,
+                      });
                     }}
                     onPlaceAnnotationAtPoint={(point, cid, cname) => {
                       if (!canEditStudio) return;
@@ -1849,7 +1854,7 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
                             sourceLabel: ann.text || ann.name || 'Objeto 3D',
                           });
                         } else {
-                          openComponentInsideSidePanel(ann.componentId);
+                          openComponentInsideSidePanel(ann.componentId, { autoPlayFirst: true });
                         }
                       } else if (
                         workspaceMode === 'student' ||
@@ -1907,7 +1912,7 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
                       const targetId =
                         selectedComponentId || detectedComponents[0]?.componentId || null;
                       if (targetId) {
-                        openComponentInsideSidePanel(targetId);
+                        openComponentInsideSidePanel(targetId, { autoPlayFirst: true });
                       } else {
                         setInspectionOpen(true);
                       }
@@ -2014,7 +2019,7 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
               actorName={actorName}
               onUpdateProject={(next, audit) => persistTrainingProject(next, audit)}
               onSelectComponent={(cid, openInsp) => {
-                openComponentInsideSidePanel(cid);
+                openComponentInsideSidePanel(cid, { autoPlayFirst: true });
                 if (openInsp) setInspectionOpen(true);
               }}
               onFocusComponent={(cid) => viewerRef.current?.focusComponentById(cid)}

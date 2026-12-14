@@ -14,6 +14,8 @@ export interface WorkspaceHandCursorState {
   clientY: number;
   pinching: boolean;
   hoveredLabel?: string;
+  pinchProgress?: number;
+  awaitingRelease?: boolean;
 }
 
 type WidthStep = 30 | 35 | 40 | 45 | 50 | 55 | 62;
@@ -97,9 +99,18 @@ export const Interactive3DWorkspace: React.FC<Interactive3DWorkspaceProps> = ({
   const [isMinimized, setIsMinimized] = useState(false);
   const [mobilePane, setMobilePane] = useState<'split' | '3d' | 'content'>('split');
   const draggingSplitRef = useRef(false);
+  const prevSelectedCompIdRef = useRef<string | null>(selectedComponent?.componentId || null);
 
   const showSidePanel = Boolean(panelOpen && selectedComponent);
   const activeDesktopSplit = showSidePanel && !isMinimized;
+
+  useEffect(() => {
+    const currentId = selectedComponent?.componentId || null;
+    if (panelOpen && currentId && currentId !== prevSelectedCompIdRef.current) {
+      setIsMinimized(false);
+    }
+    prevSelectedCompIdRef.current = currentId;
+  }, [panelOpen, selectedComponent?.componentId]);
 
   useEffect(() => {
     if (activeMediaItem && isMinimized) {
@@ -287,16 +298,50 @@ export const Interactive3DWorkspace: React.FC<Interactive3DWorkspaceProps> = ({
           ref={area2CursorRef}
           className="pointer-events-none fixed left-0 top-0 z-[75] flex flex-col items-center"
         >
-          <span
-            className={`w-6 h-6 rounded-full border-2 shadow-lg transition-transform ${
-              area2Cursor.pinching
-                ? 'scale-75 bg-emerald-400 border-white'
-                : 'bg-[#F28C28]/45 border-[#F28C28]'
-            }`}
-          />
-          {area2Cursor.hoveredLabel && (
+          <div className="relative flex items-center justify-center w-11 h-11">
+            {(area2Cursor.pinchProgress || 0) > 0 && (
+              <svg className="w-11 h-11 -rotate-90" viewBox="0 0 40 40">
+                <circle
+                  cx="20"
+                  cy="20"
+                  r="16"
+                  fill="none"
+                  stroke="rgba(255,255,255,0.22)"
+                  strokeWidth="3"
+                />
+                <circle
+                  cx="20"
+                  cy="20"
+                  r="16"
+                  fill="none"
+                  stroke="#34d399"
+                  strokeWidth="3.5"
+                  strokeLinecap="round"
+                  strokeDasharray={100.53}
+                  strokeDashoffset={
+                    100.53 * (1 - Math.max(0, Math.min(1, area2Cursor.pinchProgress || 0)))
+                  }
+                />
+              </svg>
+            )}
+            <span
+              className={`absolute w-5 h-5 rounded-full border-2 shadow-lg transition-transform ${
+                area2Cursor.pinching
+                  ? 'scale-75 bg-emerald-400 border-white'
+                  : 'bg-[#F28C28]/55 border-[#F28C28]'
+              }`}
+            />
+          </div>
+          {(area2Cursor.hoveredLabel || (area2Cursor.pinchProgress || 0) > 0 || area2Cursor.awaitingRelease) && (
             <span className="mt-1 px-2 py-0.5 rounded bg-[#101B2D]/95 text-[10px] font-bold text-[#F28C28] whitespace-nowrap border border-[#F28C28]/50">
-              {area2Cursor.hoveredLabel}
+              {area2Cursor.awaitingRelease
+                ? 'Selecionado · Afaste os dedos'
+                : (area2Cursor.pinchProgress || 0) > 0
+                ? `${area2Cursor.hoveredLabel || 'Abrir'} · ${Math.min(
+                    3.0,
+                    (area2Cursor.pinchProgress || 0) * 3
+                  ).toFixed(1)}s / 3.0s`
+                : area2Cursor.hoveredLabel}
             </span>
           )}
         </div>

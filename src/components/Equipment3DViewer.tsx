@@ -85,7 +85,6 @@ import {
   analyzeHandLandmarks,
   DEFAULT_INTERACTION_SETTINGS,
   drawHandLandmarksOverlay,
-  GESTURE_LABELS,
   getLastHandTrackingError,
   initializeHandLandmarker,
 } from '../services/handTrackingService';
@@ -103,6 +102,16 @@ import {
 } from '../utils/mobile3dUtils';
 import { buildAppAssetUrl } from '../services/authService';
 import { normalizeVoiceText, VoiceEngineState } from '../services/voiceCommandService';
+import {
+  createInitialPinchDwellState,
+  PINCH_CONFIRM_DURATION_MS,
+  PinchDwellState,
+  resolveNearestVisible3DHit,
+  SelectionDedupRecord,
+  SelectionInputSource,
+  shouldDispatchUnifiedSelection,
+  stepPinchDwellState,
+} from '../utils/interactive3dSelection';
 
 export type MiningModel3DType = 'excavator' | 'haul_truck' | 'hydraulic_unit';
 
@@ -242,7 +251,14 @@ interface Equipment3DViewerProps {
   fillParent?: boolean;
   gestureWorkspaceRef?: React.RefObject<HTMLDivElement | null>;
   onWorkspaceArea2Cursor?: (
-    cursor: { clientX: number; clientY: number; pinching: boolean; hoveredLabel?: string } | null
+    cursor: {
+      clientX: number;
+      clientY: number;
+      pinching: boolean;
+      hoveredLabel?: string;
+      pinchProgress?: number;
+      awaitingRelease?: boolean;
+    } | null
   ) => void;
 }
 
@@ -1215,14 +1231,22 @@ const StudioStage: React.FC<{
     <group>
       {/* Procedural Grid Floor (hidden in AR / Photo background mode unless alignment grid is toggled on) */}
       {!hideFloorGrid && (
-        <mesh rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
+        <mesh
+          rotation={[-Math.PI / 2, 0, 0]}
+          receiveShadow
+          userData={{ nonInteractiveStage: true }}
+        >
           <planeGeometry args={[48, 48]} />
           <meshStandardMaterial map={floorTex} roughness={0.85} metalness={0.12} />
         </mesh>
       )}
 
       {/* Radial Contact Shadow Grounding */}
-      <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.02, 0]}>
+      <mesh
+        rotation={[-Math.PI / 2, 0, 0]}
+        position={[0, 0.02, 0]}
+        userData={{ nonInteractiveStage: true }}
+      >
         <planeGeometry args={[7.2, 5.6]} />
         <meshBasicMaterial
           map={shadowTex}
@@ -1836,47 +1860,20 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
     applyVisualOverrides();
   }, [applyVisualOverrides]);
 
-  // Register 3D raycast bridge for hand-tracking pointer selection
+  // Register 3D raycast bridge for hand-tracking pointer selection (nearest visible hit only; never pierce occluders)
   useEffect(() => {
     if (!raycastBridgeRef) return;
     raycastBridgeRef.current = (ndcX: number, ndcY: number) => {
       _rayNdc.set(ndcX, ndcY);
       _raycaster.setFromCamera(_rayNdc, camera);
       const hits = _raycaster.intersectObjects(scene.children, true);
-      let firstAnnotationId: string | undefined;
-      let firstComponentId: string | undefined;
-      let firstWorldPoint: [number, number, number] | undefined;
-
-      for (const hit of hits) {
-        let cur: THREE.Object3D | null = hit.object;
-        while (cur) {
-          if (!firstAnnotationId && typeof cur.userData?.annotationId === 'string') {
-            firstAnnotationId = cur.userData.annotationId;
-            firstWorldPoint = [
-              Number(hit.point.x.toFixed(3)),
-              Number(hit.point.y.toFixed(3)),
-              Number(hit.point.z.toFixed(3)),
-            ];
-          }
-          if (!firstComponentId && typeof cur.userData?.componentId === 'string') {
-            firstComponentId = cur.userData.componentId;
-            if (!firstWorldPoint) {
-              firstWorldPoint = [
-                Number(hit.point.x.toFixed(3)),
-                Number(hit.point.y.toFixed(3)),
-                Number(hit.point.z.toFixed(3)),
-              ];
-            }
-          }
-          cur = cur.parent;
-        }
-        if (firstAnnotationId) break;
-      }
-
+      const resolved = resolveNearestVisible3DHit(hits);
       return {
-        annotationId: firstAnnotationId,
-        componentId: firstComponentId,
-        worldPoint: firstWorldPoint,
+        annotationId: resolved.annotationId,
+        componentId: resolved.componentId,
+        partTitle: resolved.partTitle,
+        partSpec: resolved.partSpec,
+        worldPoint: resolved.worldPoint,
       };
     };
     return () => {
@@ -2529,12 +2526,39 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
     }
   });
 
+  const resolvePartUserData = (startObj: THREE.Object3D | null) => {
+    let cur: THREE.Object3D | null = startObj;
+    let partTitle = '';
+    let partSpec = '';
+    let componentId = '';
+    let implementKey: ImplementDragKey | undefined;
+    while (cur && cur !== rootGroupRef.current) {
+      if (!partTitle && typeof cur.userData?.partTitle === 'string') {
+        partTitle = cur.userData.partTitle;
+      }
+      if (!partSpec && typeof cur.userData?.partSpec === 'string') {
+        partSpec = cur.userData.partSpec;
+      }
+      if (!componentId && typeof cur.userData?.componentId === 'string') {
+        componentId = cur.userData.componentId;
+      }
+      if (!implementKey && typeof cur.userData?.implementKey === 'string') {
+        implementKey = cur.userData.implementKey as ImplementDragKey;
+      }
+      cur = cur.parent;
+    }
+    return { partTitle, partSpec, componentId, implementKey };
+  };
+
   const handleGroupPointerDown = (e: ThreeEvent<PointerEvent>) => {
+    // Mouse selection uses left button only; right/middle mouse drag pans camera
+    if (e.nativeEvent.pointerType === 'mouse' && e.nativeEvent.button !== 0) return;
+
     const pid = e.nativeEvent.pointerId;
     activePointerIdsRef.current.add(pid);
     const isMulti = activePointerIdsRef.current.size > 1;
     const hitObj = e.object;
-    const implementKey = hitObj.userData.implementKey as ImplementDragKey | undefined;
+    const { implementKey } = resolvePartUserData(hitObj);
 
     pointerDownMetaRef.current = {
       pos: { x: e.nativeEvent.clientX, y: e.nativeEvent.clientY },
@@ -2556,6 +2580,8 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
   };
 
   const handleGroupPointerUp = (e: ThreeEvent<PointerEvent>) => {
+    if (e.nativeEvent.pointerType === 'mouse' && e.nativeEvent.button !== 0) return;
+
     const pid = e.nativeEvent.pointerId;
     const wasMulti = activePointerIdsRef.current.size > 1 || pointerDownMetaRef.current?.multiTouch;
     activePointerIdsRef.current.delete(pid);
@@ -2573,16 +2599,15 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
       lastTapTime: lastTapMetaRef.current.time,
       lastTapPos: lastTapMetaRef.current.pos,
       nowMs,
+      maxMovePx: 8,
+      maxTapDurationMs: 650,
     });
     lastTapMetaRef.current = { time: nextLastTapTime, pos: nextLastTapPos };
 
     if (kind === 'ignore') return;
 
     const hitObj = e.object;
-    const partTitle = String(hitObj.userData.partTitle || '');
-    const partSpec = String(hitObj.userData.partSpec || '');
-    const componentId = String(hitObj.userData.componentId || '');
-    const implementKey = hitObj.userData.implementKey as ImplementDragKey | undefined;
+    const { partTitle, partSpec, componentId, implementKey } = resolvePartUserData(hitObj);
 
     if (placementAnnotationDraft?.active && onPlaceAnnotationAtPoint) {
       e.stopPropagation();
@@ -2595,8 +2620,11 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
       return;
     }
 
-    if (partTitle) {
-      e.stopPropagation();
+    // Stop propagation immediately on the nearest visible mesh so occluded objects behind it are never picked
+    e.stopPropagation();
+
+    if (partTitle || componentId) {
+      const resolvedTitle = partTitle || componentId;
       if (implementKey === 'custom') {
         selectedCustomPartRef.current = {
           mesh: hitObj,
@@ -2613,12 +2641,23 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
       const detectedMeta: DetectedComponentInfo | undefined = componentId
         ? {
             componentId,
-            name: partTitle,
+            name: resolvedTitle,
             defaultSpec: partSpec,
             worldCenter: matchedPart?.worldCenter || [e.point.x, e.point.y, e.point.z],
           }
         : undefined;
-      onSelectPart(partTitle, partSpec, implementKey, hitObj, componentId || undefined, detectedMeta);
+
+      // Single click / single tap opens immediately; double-tap focuses camera without duplicate re-open if already selected
+      if (kind === 'tap' || componentId !== selectedComponentId) {
+        onSelectPart(
+          resolvedTitle,
+          partSpec,
+          implementKey,
+          hitObj,
+          componentId || undefined,
+          detectedMeta
+        );
+      }
 
       if (kind === 'double_tap') {
         if (componentId) {
@@ -2706,6 +2745,16 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
             onPointerDown={handleGroupPointerDown}
             onPointerUp={handleGroupPointerUp}
             onPointerCancel={handleGroupPointerCancel}
+            onPointerOver={(e) => {
+              const { partTitle, componentId } = resolvePartUserData(e.object);
+              if (partTitle || componentId) {
+                e.stopPropagation();
+                gl.domElement.style.cursor = 'pointer';
+              }
+            }}
+            onPointerOut={() => {
+              gl.domElement.style.cursor = 'grab';
+            }}
           />
           <Annotations3DLayer
             annotations={annotations}
@@ -2970,6 +3019,10 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
     x: number;
     y: number;
     pinching: boolean;
+    pinchProgress: number;
+    remainingMs: number;
+    targetLabel?: string;
+    awaitingRelease?: boolean;
   } | null>(null);
   const [hoveredAnnotationId, setHoveredAnnotationId] = useState<string | null>(null);
 
@@ -2985,11 +3038,14 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
     ((ndcX: number, ndcY: number) => {
       annotationId?: string;
       componentId?: string;
+      partTitle?: string;
+      partSpec?: string;
       worldPoint?: [number, number, number];
     }) | null
   >(null);
   const photoBgImgRef = useRef<HTMLImageElement | null>(null);
   const nativeFsRequestedRef = useRef(false);
+  const lastUnifiedSelectionRef = useRef<SelectionDedupRecord | null>(null);
 
   // Latest state refs for real-time gesture frame loop
   const latestAnnotationsRef = useRef(annotations);
@@ -3006,6 +3062,85 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
   latestDetectedPartsRef.current = detectedParts;
   const latestComponentsMetaRef = useRef(componentsMeta);
   latestComponentsMetaRef.current = componentsMeta;
+  const dispatchUnifiedSelectionRef = useRef<
+    (params: {
+      source: SelectionInputSource;
+      componentId?: string;
+      annotation?: Annotation3DItem;
+      partTitle?: string;
+      partSpec?: string;
+      implementKey?: ImplementDragKey;
+      detectedMeta?: DetectedComponentInfo;
+    }) => void
+  >(() => undefined);
+  dispatchUnifiedSelectionRef.current = (params) => {
+    const now = performance.now();
+    const targetKey = params.annotation
+      ? `ann:${params.annotation.id}`
+      : params.componentId
+      ? `comp:${params.componentId}`
+      : params.partTitle
+      ? `part:${params.partTitle}`
+      : '';
+    if (
+      !shouldDispatchUnifiedSelection(
+        lastUnifiedSelectionRef.current,
+        targetKey,
+        params.source,
+        now,
+        240
+      )
+    ) {
+      return;
+    }
+    lastUnifiedSelectionRef.current = {
+      targetKey,
+      source: params.source,
+      at: now,
+    };
+
+    if (params.annotation) {
+      onSelectAnnotation?.(params.annotation);
+      if (params.source === 'gesture_pinch') {
+        onGestureDetected?.('open_content', params.annotation.id);
+      }
+      triggerInvalidate();
+      return;
+    }
+
+    if (params.componentId) {
+      const matchedMeta =
+        params.detectedMeta ||
+        latestDetectedPartsRef.current.find((p) => p.componentId === params.componentId);
+      const customMeta = latestComponentsMetaRef.current?.[params.componentId];
+      const title =
+        params.partTitle || customMeta?.name || matchedMeta?.name || params.componentId;
+      const spec =
+        params.partSpec || customMeta?.functionDesc || matchedMeta?.defaultSpec || '';
+
+      setSelectedPart({
+        title,
+        spec,
+        implementKey: params.implementKey,
+        componentId: params.componentId,
+      });
+      onPartSelected?.(title, spec);
+      onSelectComponent?.(params.componentId, matchedMeta);
+      if (params.source === 'gesture_pinch') {
+        onGestureDetected?.('open_content', params.componentId);
+      }
+      triggerInvalidate();
+    } else if (params.partTitle) {
+      setSelectedPart({
+        title: params.partTitle,
+        spec: params.partSpec || '',
+        implementKey: params.implementKey,
+      });
+      onPartSelected?.(params.partTitle, params.partSpec || '');
+      triggerInvalidate();
+    }
+  };
+
   const gestureCallbacksRef = useRef({
     onSelectAnnotation,
     onSelectComponent,
@@ -3215,6 +3350,7 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
 
       let lastVideoTime = -1;
       let prevPointer: { x: number; y: number } | null = null;
+      let smoothPointer: { x: number; y: number } | null = null;
       let prevTwoHandSpan: number | null = null;
       let prevTwoHandX: number | null = null;
       let stableGesture: GestureCommandType = 'none';
@@ -3223,8 +3359,7 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
       let lastDispatchedAt = 0;
       let lastHoveredAnnId: string | undefined;
       let lastDragSyncAt = 0;
-      let pinchHoldStartedAt = 0;
-      let pinchConfirmFired = false;
+      let dwellState: PinchDwellState = createInitialPinchDwellState(PINCH_CONFIRM_DURATION_MS);
 
       const tick = () => {
         const video = gestureVideoRef.current;
@@ -3257,22 +3392,37 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
               );
             }
 
+            const nowMs = Date.now();
+
             if (analyzed && analyzed.handCount > 0) {
               if (gesturesPausedRef.current) {
-                // Keep pointer hidden while paused via open palm
+                dwellState = stepPinchDwellState(dwellState, {
+                  nowMs,
+                  handDetected: true,
+                  paused: true,
+                  isPinching: false,
+                  targetKey: null,
+                }).nextState;
                 setHandPointer(null);
                 gestureCallbacksRef.current.onWorkspaceArea2Cursor?.(null);
                 prevPointer = null;
+                smoothPointer = null;
                 prevTwoHandSpan = null;
                 prevTwoHandX = null;
                 gestureRafRef.current = requestAnimationFrame(tick);
                 return;
               }
 
-              const isPinchingVisual =
-                analyzed.isPinching ||
-                analyzed.detectedGesture === 'pinch_select' ||
-                analyzed.detectedGesture === 'pinch_move';
+              // Gentle EMA smoothing filters hand tremor without lagging intentional movement
+              const ptrX = smoothPointer
+                ? smoothPointer.x + (analyzed.pointerX - smoothPointer.x) * 0.42
+                : analyzed.pointerX;
+              const ptrY = smoothPointer
+                ? smoothPointer.y + (analyzed.pointerY - smoothPointer.y) * 0.42
+                : analyzed.pointerY;
+              smoothPointer = { x: ptrX, y: ptrY };
+
+              const isPinchingNow = analyzed.isPinching;
 
               const wsRect =
                 gestureWorkspaceRef?.current?.getBoundingClientRect() ||
@@ -3282,62 +3432,121 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
                 viewerContainerRef.current?.getBoundingClientRect();
 
               let pointerInCanvas = true;
+              let relX = ptrX;
+              let relY = ptrY;
+              let absClientX = 0;
+              let absClientY = 0;
               let rayHit:
                 | {
                     annotationId?: string;
                     componentId?: string;
+                    partTitle?: string;
+                    partSpec?: string;
                     worldPoint?: [number, number, number];
                   }
                 | undefined;
               let hoveredDomTarget: HTMLElement | null = null;
 
               if (wsRect && canvasRect && canvasRect.width > 0 && canvasRect.height > 0) {
-                const clientX = wsRect.left + analyzed.pointerX * wsRect.width;
-                const clientY = wsRect.top + analyzed.pointerY * wsRect.height;
+                absClientX = wsRect.left + ptrX * wsRect.width;
+                absClientY = wsRect.top + ptrY * wsRect.height;
 
                 const insideCanvas =
-                  clientX >= canvasRect.left &&
-                  clientX <= canvasRect.right &&
-                  clientY >= canvasRect.top &&
-                  clientY <= canvasRect.bottom;
+                  absClientX >= canvasRect.left &&
+                  absClientX <= canvasRect.right &&
+                  absClientY >= canvasRect.top &&
+                  absClientY <= canvasRect.bottom;
 
                 if (insideCanvas) {
                   pointerInCanvas = true;
-                  gestureCallbacksRef.current.onWorkspaceArea2Cursor?.(null);
-                  const relX = (clientX - canvasRect.left) / canvasRect.width;
-                  const relY = (clientY - canvasRect.top) / canvasRect.height;
-                  setHandPointer({ x: relX, y: relY, pinching: isPinchingVisual });
+                  relX = (absClientX - canvasRect.left) / canvasRect.width;
+                  relY = (absClientY - canvasRect.top) / canvasRect.height;
                   const ndcX = relX * 2 - 1;
                   const ndcY = -(relY * 2 - 1);
                   rayHit = raycastBridgeRef.current?.(ndcX, ndcY);
                 } else {
                   pointerInCanvas = false;
-                  setHandPointer(null);
                   const hitEl = document
-                    .elementFromPoint(clientX, clientY)
+                    .elementFromPoint(absClientX, absClientY)
                     ?.closest('[data-gesture-target]') as HTMLElement | null;
                   hoveredDomTarget = hitEl;
-                  gestureCallbacksRef.current.onWorkspaceArea2Cursor?.({
-                    clientX,
-                    clientY,
-                    pinching: isPinchingVisual,
-                    hoveredLabel: hitEl?.textContent?.trim()?.slice(0, 28) || undefined,
-                  });
                 }
               } else {
-                setHandPointer({
-                  x: analyzed.pointerX,
-                  y: analyzed.pointerY,
-                  pinching: isPinchingVisual,
-                });
-                const ndcX = analyzed.pointerX * 2 - 1;
-                const ndcY = -(analyzed.pointerY * 2 - 1);
+                const ndcX = ptrX * 2 - 1;
+                const ndcY = -(ptrY * 2 - 1);
                 rayHit = raycastBridgeRef.current?.(ndcX, ndcY);
               }
 
               if (rayHit?.annotationId !== lastHoveredAnnId) {
                 lastHoveredAnnId = rayHit?.annotationId;
                 setHoveredAnnotationId(lastHoveredAnnId || null);
+              }
+
+              // Identify the current object under the virtual hand cursor
+              let targetKey: string | null = null;
+              let targetLabel: string | null = null;
+              if (!pointerInCanvas && hoveredDomTarget) {
+                const rawAttr = hoveredDomTarget.getAttribute('data-gesture-target');
+                const domId =
+                  (rawAttr && rawAttr !== 'true' ? rawAttr : null) ||
+                  hoveredDomTarget.getAttribute('aria-label') ||
+                  hoveredDomTarget.textContent?.trim()?.slice(0, 48) ||
+                  'ui-target';
+                targetKey = `dom:${domId}`;
+                targetLabel =
+                  hoveredDomTarget.getAttribute('aria-label') ||
+                  hoveredDomTarget.textContent?.trim()?.slice(0, 28) ||
+                  'Abrir item';
+              } else if (pointerInCanvas && rayHit?.annotationId) {
+                const ann = latestAnnotationsRef.current.find(
+                  (a) => a.id === rayHit?.annotationId
+                );
+                targetKey = `ann:${rayHit.annotationId}`;
+                targetLabel = ann?.text || ann?.name || 'Objeto 3D';
+              } else if (pointerInCanvas && rayHit?.componentId) {
+                const customMeta = latestComponentsMetaRef.current?.[rayHit.componentId];
+                const det = latestDetectedPartsRef.current.find(
+                  (p) => p.componentId === rayHit?.componentId
+                );
+                targetKey = `comp:${rayHit.componentId}`;
+                targetLabel =
+                  customMeta?.name || det?.name || rayHit.partTitle || rayHit.componentId;
+              }
+
+              // Strict 3-second pinch dwell state machine
+              const dwellStep = stepPinchDwellState(dwellState, {
+                nowMs,
+                handDetected: true,
+                paused: false,
+                isPinching: isPinchingNow,
+                targetKey,
+                targetLabel,
+                durationMs: PINCH_CONFIRM_DURATION_MS,
+              });
+              dwellState = dwellStep.nextState;
+
+              // Update virtual cursor with live 0..1 progress ring on either Area 1 (3D) or Area 2 (side panel)
+              if (pointerInCanvas) {
+                gestureCallbacksRef.current.onWorkspaceArea2Cursor?.(null);
+                setHandPointer({
+                  x: relX,
+                  y: relY,
+                  pinching: isPinchingNow,
+                  pinchProgress: dwellState.progress,
+                  remainingMs: dwellState.remainingMs,
+                  targetLabel: targetLabel || undefined,
+                  awaitingRelease: dwellState.requireRelease,
+                });
+              } else {
+                setHandPointer(null);
+                gestureCallbacksRef.current.onWorkspaceArea2Cursor?.({
+                  clientX: absClientX,
+                  clientY: absClientY,
+                  pinching: isPinchingNow,
+                  hoveredLabel: targetLabel || undefined,
+                  pinchProgress: dwellState.progress,
+                  awaitingRelease: dwellState.requireRelease,
+                });
               }
 
               // Two-hand zoom (hands apart = zoom out, closer = zoom in) + orbit (only when pointer in 3D canvas)
@@ -3351,7 +3560,7 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
                   }
                 }
                 if (prevTwoHandX !== null) {
-                  const xDelta = analyzed.pointerX - prevTwoHandX;
+                  const xDelta = ptrX - prevTwoHandX;
                   if (Math.abs(xDelta) > 0.006) {
                     cameraPresetRef.current = null;
                     orbitRotateDeltaRef.current.azimuth -=
@@ -3360,50 +3569,51 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
                   }
                 }
                 prevTwoHandSpan = analyzed.twoHandSpan;
-                prevTwoHandX = analyzed.pointerX;
+                prevTwoHandX = ptrX;
               } else {
                 prevTwoHandSpan = null;
                 prevTwoHandX = null;
               }
 
-              // Single-hand horizontal motion rotates model left/right smoothly when over 3D canvas
+              // Single-hand horizontal motion rotates model smoothly when open hand moves over 3D canvas (never during pinch selection)
               if (
                 pointerInCanvas &&
                 analyzed.handCount === 1 &&
-                !analyzed.isPinching &&
+                !isPinchingNow &&
                 !analyzed.isOpenPalm &&
                 prevPointer
               ) {
-                const dx = analyzed.pointerX - prevPointer.x;
-                if (Math.abs(dx) > 0.0065) {
+                const dx = ptrX - prevPointer.x;
+                if (Math.abs(dx) > 0.0075) {
                   cameraPresetRef.current = null;
                   orbitRotateDeltaRef.current.azimuth -=
-                    dx * 3.8 * latestSettingsRef.current.rotateSpeed;
+                    dx * 3.6 * latestSettingsRef.current.rotateSpeed;
                   triggerInvalidate();
                 }
               }
 
-              // Pinch drag movement (move unlocked annotation in Instructor mode OR orbit camera)
+              // Pinch drag movement ONLY in empty space (never rotate the model away while holding 3s pinch on a 3D object!)
               if (
                 pointerInCanvas &&
-                (analyzed.detectedGesture === 'pinch_move' || analyzed.isPinching) &&
+                isPinchingNow &&
+                dwellState.status !== 'holding' &&
+                !targetKey &&
                 prevPointer
               ) {
-                const dx = analyzed.pointerX - prevPointer.x;
-                const dy = analyzed.pointerY - prevPointer.y;
-                if (Math.abs(dx) > 0.004 || Math.abs(dy) > 0.004) {
+                const dx = ptrX - prevPointer.x;
+                const dy = ptrY - prevPointer.y;
+                if (Math.abs(dx) > 0.005 || Math.abs(dy) > 0.005) {
                   const selAnn = latestAnnotationsRef.current.find(
                     (a) => a.id === latestSelectedAnnIdRef.current
                   );
-                  const now = Date.now();
                   if (
                     latestWorkspaceModeRef.current === 'instructor' &&
                     selAnn &&
                     !selAnn.locked &&
                     gestureCallbacksRef.current.onUpdateAnnotationTransform &&
-                    now - lastDragSyncAt > 90
+                    nowMs - lastDragSyncAt > 90
                   ) {
-                    lastDragSyncAt = now;
+                    lastDragSyncAt = nowMs;
                     const speed = 4.5 * latestSettingsRef.current.moveSpeed;
                     const nextPos: [number, number, number] = [
                       Number(THREE.MathUtils.clamp(selAnn.position[0] + dx * speed, -6, 6).toFixed(2)),
@@ -3421,135 +3631,104 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
                   } else {
                     cameraPresetRef.current = null;
                     orbitRotateDeltaRef.current.azimuth -=
-                      dx * 3.8 * latestSettingsRef.current.rotateSpeed;
+                      dx * 3.6 * latestSettingsRef.current.rotateSpeed;
                     orbitRotateDeltaRef.current.polar -=
-                      dy * 2.4 * latestSettingsRef.current.rotateSpeed;
+                      dy * 2.2 * latestSettingsRef.current.rotateSpeed;
                     triggerInvalidate();
                   }
                 }
               }
 
-              prevPointer = { x: analyzed.pointerX, y: analyzed.pointerY };
+              prevPointer = { x: ptrX, y: ptrY };
 
-              const nowMs = Date.now();
-              // Sustained confirm pinch (>= 950ms) opens linked file inside Area 2
-              if (analyzed.isPinching && pointerInCanvas) {
-                if (pinchHoldStartedAt === 0) {
-                  pinchHoldStartedAt = nowMs;
-                  pinchConfirmFired = false;
-                } else if (!pinchConfirmFired && nowMs - pinchHoldStartedAt >= 950) {
-                  pinchConfirmFired = true;
-                  if (rayHit?.annotationId) {
-                    gestureCallbacksRef.current.onGestureDetected?.('open_content', rayHit.annotationId);
-                  } else if (rayHit?.componentId) {
-                    const matchedMeta = latestDetectedPartsRef.current.find(
-                      (p) => p.componentId === rayHit?.componentId
-                    );
-                    const customMeta = latestComponentsMetaRef.current?.[rayHit.componentId];
-                    setSelectedPart({
-                      title: customMeta?.name || matchedMeta?.name || rayHit.componentId,
-                      spec: customMeta?.functionDesc || matchedMeta?.defaultSpec || '',
-                      componentId: rayHit.componentId,
+              // Execute unified selection ONLY when 3-second pinch dwell completes
+              if (dwellStep.justConfirmed && dwellStep.confirmedTargetKey) {
+                const confirmedKey = dwellStep.confirmedTargetKey;
+                if (confirmedKey.startsWith('dom:') && hoveredDomTarget) {
+                  hoveredDomTarget.click();
+                  gestureCallbacksRef.current.onGestureDetected?.('open_content');
+                } else if (confirmedKey.startsWith('ann:')) {
+                  const annId = confirmedKey.slice(4);
+                  const matchedAnn = latestAnnotationsRef.current.find((a) => a.id === annId);
+                  if (matchedAnn) {
+                    dispatchUnifiedSelectionRef.current({
+                      source: 'gesture_pinch',
+                      annotation: matchedAnn,
                     });
-                    gestureCallbacksRef.current.onRequestComponentFiles?.(rayHit.componentId);
-                    gestureCallbacksRef.current.onGestureDetected?.('open_content', rayHit.componentId);
-                  } else if (latestSelectedCompIdRef.current) {
-                    gestureCallbacksRef.current.onRequestComponentFiles?.(latestSelectedCompIdRef.current);
                   }
+                } else if (confirmedKey.startsWith('comp:')) {
+                  const compId = confirmedKey.slice(5);
+                  dispatchUnifiedSelectionRef.current({
+                    source: 'gesture_pinch',
+                    componentId: compId,
+                    partTitle: rayHit?.partTitle,
+                    partSpec: rayHit?.partSpec,
+                  });
                 }
-              } else {
-                pinchHoldStartedAt = 0;
-                pinchConfirmFired = false;
               }
 
-              // Debounced discrete gesture confirmations
+              // Debounced discrete open-palm pause gesture (never triggers pinch selection!)
               if (analyzed.detectedGesture !== stableGesture) {
                 stableGesture = analyzed.detectedGesture;
                 stableSince = nowMs;
               } else if (
-                analyzed.detectedGesture !== 'none' &&
+                (analyzed.isOpenPalm || analyzed.detectedGesture === 'open_palm_close') &&
                 nowMs - stableSince >= latestSettingsRef.current.gestureConfirmMs &&
                 (analyzed.detectedGesture !== lastDispatchedGesture || nowMs - lastDispatchedAt > 1100)
               ) {
                 lastDispatchedGesture = analyzed.detectedGesture;
                 lastDispatchedAt = nowMs;
-
-                if (analyzed.isOpenPalm || analyzed.detectedGesture === 'open_palm_close') {
-                  gesturesPausedRef.current = true;
-                  setGesturesPaused(true);
-                  setGestureHudStatus(
-                    'Gestos pausados (palma aberta). Clique em "Retomar Gestos" para continuar.'
-                  );
-                  gestureCallbacksRef.current.onRequestCloseContentWindow?.();
-                  gestureCallbacksRef.current.onGestureDetected?.('open_palm_close');
-                } else if (
-                  analyzed.detectedGesture === 'pinch_select' ||
-                  analyzed.detectedGesture === 'open_content'
-                ) {
-                  if (!pointerInCanvas && hoveredDomTarget) {
-                    hoveredDomTarget.click();
-                    gestureCallbacksRef.current.onGestureDetected?.('open_content');
-                  } else if (rayHit?.annotationId) {
-                    const matchedAnn = latestAnnotationsRef.current.find(
-                      (a) => a.id === rayHit?.annotationId
-                    );
-                    if (matchedAnn) {
-                      gestureCallbacksRef.current.onSelectAnnotation?.(matchedAnn);
-                      gestureCallbacksRef.current.onGestureDetected?.(
-                        analyzed.detectedGesture,
-                        matchedAnn.id
-                      );
-                    }
-                  } else if (rayHit?.componentId) {
-                    const matchedMeta = latestDetectedPartsRef.current.find(
-                      (p) => p.componentId === rayHit?.componentId
-                    );
-                    const customMeta = latestComponentsMetaRef.current?.[rayHit.componentId];
-                    setSelectedPart({
-                      title: customMeta?.name || matchedMeta?.name || rayHit.componentId,
-                      spec: customMeta?.functionDesc || matchedMeta?.defaultSpec || '',
-                      componentId: rayHit.componentId,
-                    });
-                    gestureCallbacksRef.current.onSelectComponent?.(
-                      rayHit.componentId,
-                      matchedMeta
-                    );
-                    gestureCallbacksRef.current.onGestureDetected?.(
-                      analyzed.detectedGesture,
-                      rayHit.componentId
-                    );
-                  } else {
-                    gestureCallbacksRef.current.onGestureDetected?.(analyzed.detectedGesture);
-                  }
-                } else {
-                  gestureCallbacksRef.current.onGestureDetected?.(
-                    analyzed.detectedGesture,
-                    rayHit?.annotationId || rayHit?.componentId
-                  );
-                }
+                gesturesPausedRef.current = true;
+                setGesturesPaused(true);
+                setGestureHudStatus(
+                  'Gestos pausados (palma aberta). Clique em "Retomar Gestos" para continuar.'
+                );
+                gestureCallbacksRef.current.onRequestCloseContentWindow?.();
+                gestureCallbacksRef.current.onGestureDetected?.('open_palm_close');
               }
 
               if (!gesturesPausedRef.current) {
-                setGestureHudStatus(
-                  analyzed.detectedGesture !== 'none'
-                    ? `Gesto: ${GESTURE_LABELS[analyzed.detectedGesture]}${
-                        rayHit?.annotationId
-                          ? ' (Objeto 3D em foco)'
-                          : hoveredDomTarget
-                          ? ' (Conteúdo em foco)'
-                          : ''
-                      }`
-                    : analyzed.hudMessage
-                );
+                if (dwellState.status === 'holding') {
+                  const elapsedSec = Math.min(
+                    3.0,
+                    (PINCH_CONFIRM_DURATION_MS - dwellState.remainingMs) / 1000
+                  ).toFixed(1);
+                  setGestureHudStatus(
+                    `Segure a pinça em "${targetLabel || 'Objeto 3D'}": ${elapsedSec}s / 3.0s`
+                  );
+                } else if (dwellState.status === 'awaiting_release') {
+                  setGestureHudStatus(
+                    'Seleção confirmada! Afaste os dedos antes de iniciar outra seleção.'
+                  );
+                } else if (dwellStep.justCanceled) {
+                  setGestureHudStatus(
+                    'Pinça cancelada — mantenha os dedos unidos sobre o objeto por 3 segundos.'
+                  );
+                } else if (isPinchingNow && !targetKey) {
+                  setGestureHudStatus('Posicione o cursor sobre um componente para selecionar');
+                } else if (targetLabel) {
+                  setGestureHudStatus(
+                    `Sobre "${targetLabel}" · Faça pinça por 3s para abrir conteúdo`
+                  );
+                } else {
+                  setGestureHudStatus(analyzed.hudMessage || 'Mão detectada');
+                }
               }
             } else {
+              // Hand lost -> cancel active 3s dwell immediately
+              dwellState = stepPinchDwellState(dwellState, {
+                nowMs,
+                handDetected: false,
+                paused: gesturesPausedRef.current,
+                isPinching: false,
+                targetKey: null,
+              }).nextState;
               setHandPointer(null);
               gestureCallbacksRef.current.onWorkspaceArea2Cursor?.(null);
               prevPointer = null;
+              smoothPointer = null;
               prevTwoHandSpan = null;
               prevTwoHandX = null;
-              pinchHoldStartedAt = 0;
-              pinchConfirmFired = false;
               if (!gesturesPausedRef.current) {
                 setGestureHudStatus('Nenhuma mão detectada — posicione a mão na câmera');
               }
@@ -4481,15 +4660,22 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
                 onComponentsDetected?.(list);
               }}
               onSelectPart={(title, spec, implementKey, _mesh, componentId, detectedMeta) => {
-                setSelectedPart({ title, spec, implementKey, componentId });
-                onPartSelected?.(title, spec);
-                if (componentId) {
-                  onSelectComponent?.(componentId, detectedMeta);
-                }
-                triggerInvalidate();
+                dispatchUnifiedSelectionRef.current({
+                  source: 'mouse',
+                  componentId,
+                  partTitle: title,
+                  partSpec: spec,
+                  implementKey,
+                  detectedMeta,
+                });
               }}
               onPlaceAnnotationAtPoint={onPlaceAnnotationAtPoint}
-              onSelectAnnotation={onSelectAnnotation}
+              onSelectAnnotation={(ann) => {
+                dispatchUnifiedSelectionRef.current({
+                  source: 'mouse',
+                  annotation: ann,
+                });
+              }}
               onSelectSceneImage={(imgItem) => {
                 setSelectedSceneImageId(imgItem.id);
                 setDockTab('sceneImages');
@@ -4544,22 +4730,61 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
           </Canvas>
         </CanvasErrorBoundary>
 
-        {/* Hand-tracking 3D virtual pointer cursor (only visible when real hand landmarks detected) */}
+        {/* Hand-tracking 3D virtual pointer cursor with 3-second circular dwell progress */}
         {gesturesActive && handPointer && effectiveInteractionSettings.showGestureCursor !== false && (
           <div
             className="pointer-events-none absolute z-10 -translate-x-1/2 -translate-y-1/2 flex flex-col items-center"
             style={{
-              left: `${Math.round(handPointer.x * 100)}%`,
-              top: `${Math.round(handPointer.y * 100)}%`,
+              left: `${(handPointer.x * 100).toFixed(2)}%`,
+              top: `${(handPointer.y * 100).toFixed(2)}%`,
             }}
           >
-            <span
-              className={`w-5 h-5 rounded-full border-2 shadow-lg transition-transform ${
-                handPointer.pinching
-                  ? 'scale-75 bg-emerald-400 border-white'
-                  : 'bg-[#F28C28]/40 border-[#F28C28]'
-              }`}
-            />
+            <div className="relative w-11 h-11 flex items-center justify-center">
+              {handPointer.pinching && handPointer.pinchProgress > 0 && !handPointer.awaitingRelease && (
+                <svg className="w-11 h-11 -rotate-90" viewBox="0 0 40 40" aria-hidden="true">
+                  <circle
+                    cx="20"
+                    cy="20"
+                    r="16"
+                    fill="none"
+                    stroke="rgba(16,27,45,0.65)"
+                    strokeWidth="3.5"
+                  />
+                  <circle
+                    cx="20"
+                    cy="20"
+                    r="16"
+                    fill="none"
+                    stroke="#34D399"
+                    strokeWidth="3.5"
+                    strokeLinecap="round"
+                    strokeDasharray={100.53}
+                    strokeDashoffset={100.53 * (1 - Math.min(1, Math.max(0, handPointer.pinchProgress)))}
+                  />
+                </svg>
+              )}
+              <span
+                className={`absolute w-5 h-5 rounded-full border-2 shadow-lg transition-transform ${
+                  handPointer.awaitingRelease
+                    ? 'scale-75 bg-sky-400 border-white'
+                    : handPointer.pinching
+                    ? 'scale-75 bg-emerald-400 border-white'
+                    : 'bg-[#F28C28]/45 border-[#F28C28]'
+                }`}
+              />
+            </div>
+            {(handPointer.targetLabel || (handPointer.pinching && handPointer.pinchProgress > 0)) && (
+              <span className="mt-0.5 px-2 py-0.5 rounded bg-[#101B2D]/95 text-[10px] font-bold text-[#F28C28] whitespace-nowrap border border-[#F28C28]/50 tabular-nums">
+                {handPointer.awaitingRelease
+                  ? 'Selecionado · Afaste os dedos'
+                  : handPointer.pinching && handPointer.pinchProgress > 0
+                  ? `${handPointer.targetLabel ? `${handPointer.targetLabel} · ` : ''}${Math.min(
+                      3.0,
+                      (PINCH_CONFIRM_DURATION_MS - handPointer.remainingMs) / 1000
+                    ).toFixed(1)}s / 3.0s`
+                  : handPointer.targetLabel}
+              </span>
+            )}
           </div>
         )}
       </div>
@@ -6916,12 +7141,13 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
           onSelectPart={(partId, focus = false) => {
             const found = detectedParts.find((d) => d.componentId === partId);
             const customMeta = componentsMeta?.[partId];
-            setSelectedPart({
-              title: customMeta?.name || found?.name || partId,
-              spec: customMeta?.functionDesc || found?.defaultSpec || 'Não cadastrado',
+            dispatchUnifiedSelectionRef.current({
+              source: 'touch',
               componentId: partId,
+              partTitle: customMeta?.name || found?.name || partId,
+              partSpec: customMeta?.functionDesc || found?.defaultSpec || 'Não cadastrado',
+              detectedMeta: found,
             });
-            onSelectComponent?.(partId, found);
             if (focus) {
               focusComponentRef.current?.(partId);
             }

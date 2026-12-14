@@ -1965,7 +1965,9 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
               panelOpen={Boolean(pubSections.components && inspectionOpen && linkedEquipment)}
               activeMediaItem={sideMediaItem}
               onSelectMediaItem={setSideMediaItem}
-              onSelectComponent={(cid) => openComponentInsideSidePanel(cid)}
+              onSelectComponent={(cid) =>
+                openComponentInsideSidePanel(cid, { autoPlayFirst: true })
+              }
               onSaveComponentMeta={handleSaveComponentMetadata}
               onClosePanel={() => {
                 setInspectionOpen(false);
@@ -2024,8 +2026,11 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
                       effectiveTrainingProject?.interactionSettings || DEFAULT_INTERACTION_SETTINGS
                     }
                     onComponentsDetected={setDetectedComponents}
-                    onSelectComponent={(compId) => {
-                      openComponentInsideSidePanel(compId);
+                    onSelectComponent={(compId, meta) => {
+                      openComponentInsideSidePanel(compId, {
+                        autoPlayFirst: true,
+                        fallbackName: meta?.name,
+                      });
                     }}
                     onSelectAnnotation={(ann) => {
                       if (!pubSections.components) return;
@@ -2068,7 +2073,7 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
                     onOpenInspectionForSelected={() => {
                       if (!pubSections.components) return;
                       if (selectedComponentId) {
-                        openComponentInsideSidePanel(selectedComponentId);
+                        openComponentInsideSidePanel(selectedComponentId, { autoPlayFirst: true });
                       } else {
                         setInspectionOpen(true);
                       }
@@ -2114,7 +2119,7 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
                       key={comp.componentId}
                       type="button"
                       onClick={() => {
-                        openComponentInsideSidePanel(comp.componentId);
+                        openComponentInsideSidePanel(comp.componentId, { autoPlayFirst: true });
                         viewerRef.current?.focusComponentById(comp.componentId);
                       }}
                       className={`min-h-[44px] px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer border ${

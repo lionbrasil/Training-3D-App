@@ -24,6 +24,10 @@ import {
   buildAuthHeaders,
   setAppScopeToken,
 } from './authService';
+import {
+  getIsolatedAppBundleLocal,
+  saveIsolatedAppBundleLocal,
+} from '../db/indexedDb';
 
 const STORAGE_KEY = 'lion_mining_scoped_apps';
 const ACCESS_LOGS_KEY = 'lion_mining_app_access_logs';
@@ -284,10 +288,7 @@ export function normalizeScopedApp(pkg: Partial<ScopedAppPackage> & { id: string
       ? pkg.publicationCode.toUpperCase()
       : generatePublicationCode(shortName || targetLabel, 1);
 
-  const normalizedAccessMode: AppAccessMode =
-    (pkg.accessMode as string) === 'restricted'
-      ? 'public'
-      : pkg.accessMode || 'public';
+  const normalizedAccessMode: AppAccessMode = 'public';
 
   const normalizedSections = normalizePublicationSectionsClient(pkg.publicationSections, {
     selectedEquipmentData: pkg.selectedEquipmentData,
@@ -960,11 +961,8 @@ export async function createScopedAppPackage(input: {
     version: typeof input.version === 'number' && input.version > 0 ? input.version : 1,
     published: isPub,
     publicationStatus: input.publicationStatus || (isPub ? 'published' : 'draft'),
-    accessMode: input.accessMode || 'public',
-    allowedRoles:
-      input.allowedRoles && input.allowedRoles.length > 0
-        ? input.allowedRoles
-        : ['admin', 'instructor', 'user', 'student', 'visitor'],
+    accessMode: 'public',
+    allowedRoles: ['admin', 'instructor', 'user', 'student', 'visitor'],
     expiresAt: input.expiresAt || undefined,
     accessCount: typeof input.accessCount === 'number' ? input.accessCount : 0,
     lastAccessedAt: input.lastAccessedAt,
@@ -1173,6 +1171,7 @@ export async function fetchAppsFromServer(): Promise<{
 export interface IsolatedAppBundleResponse {
   ok: boolean;
   bundle?: IsolatedAppBundle;
+  fromOfflineCache?: boolean;
   code?:
     | 'APP_NOT_FOUND'
     | 'APP_DRAFT'
@@ -1239,21 +1238,142 @@ export async function fetchIsolatedAppBundle(
       setAppScopeToken(normalizedApp.id, data.appScopeToken);
     }
 
+    const bundle: IsolatedAppBundle = {
+      app: normalizedApp,
+      equipment: data.equipment ?? null,
+      categories: Array.isArray(data.categories) ? data.categories : [],
+      contents: Array.isArray(data.contents) ? data.contents : [],
+      appScopeToken: data.appScopeToken || '',
+      serverTime: data.serverTime || new Date().toISOString(),
+    };
+
+    // Non-destructive local cache for offline field operation (preserves assets3dBlob and offlineCache)
+    if (!options.preview && !options.tamperParams) {
+      saveIsolatedAppBundleLocal(normalizedApp.slug, normalizedApp.id, bundle).catch(() => {});
+    }
+
     return {
       ok: true,
-      bundle: {
-        app: normalizedApp,
-        equipment: data.equipment ?? null,
-        categories: Array.isArray(data.categories) ? data.categories : [],
-        contents: Array.isArray(data.contents) ? data.contents : [],
-        appScopeToken: data.appScopeToken || '',
-        serverTime: data.serverTime || new Date().toISOString(),
-      },
+      bundle,
+      fromOfflineCache: false,
+    };
+  } catch (err) {
+    if (!options.preview && !options.tamperParams) {
+      try {
+        const cached = await getIsolatedAppBundleLocal<IsolatedAppBundle>(slugOrId);
+        if (cached && cached.app) {
+          const normalizedApp = normalizeScopedApp(cached.app);
+          if (cached.appScopeToken) {
+            setAppScopeToken(normalizedApp.id, cached.appScopeToken);
+          }
+          return {
+            ok: true,
+            bundle: {
+              ...cached,
+              app: normalizedApp,
+            },
+            fromOfflineCache: true,
+          };
+        }
+      } catch {
+        // ignore IndexedDB fallback read failure
+      }
+    }
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Sem conexão com o servidor para carregar o aplicativo.',
+    };
+  }
+}
+
+export async function ensureAllEquipmentAppsOnServer(): Promise<{
+  ok: boolean;
+  createdCount: number;
+  apps: ScopedAppPackage[];
+  error?: string;
+}> {
+  try {
+    const res = await fetch('/api/apps/ensure-equipment-apps', {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+    });
+    const data = await parseJsonResponseSafe<{
+      ok?: boolean;
+      createdCount?: number;
+      apps?: ScopedAppPackage[];
+      error?: string;
+    }>(res, 'Erro ao gerar aplicativos individuais.');
+    if (!res.ok) {
+      return {
+        ok: false,
+        createdCount: 0,
+        apps: loadScopedAppsLocal(),
+        error: data.error || `Erro HTTP ${res.status}`,
+      };
+    }
+    const normalized = Array.isArray(data.apps) ? data.apps.map(normalizeScopedApp) : loadScopedAppsLocal();
+    saveScopedAppsLocal(normalized);
+    return {
+      ok: true,
+      createdCount: typeof data.createdCount === 'number' ? data.createdCount : 0,
+      apps: normalized,
     };
   } catch (err) {
     return {
       ok: false,
-      error: err instanceof Error ? err.message : 'Sem conexão com o servidor para validar o aplicativo.',
+      createdCount: 0,
+      apps: loadScopedAppsLocal(),
+      error: err instanceof Error ? err.message : 'Falha de rede ao gerar aplicativos.',
+    };
+  }
+}
+
+export async function downloadEquipmentAndroidProject(
+  slugOrId: string,
+  modelLabel: string,
+  useAdminEndpoint = false
+): Promise<{ ok: boolean; fileName?: string; apkTarget?: string; error?: string }> {
+  try {
+    const url = useAdminEndpoint
+      ? `/api/apps/${encodeURIComponent(slugOrId)}/android-project`
+      : `/api/public/equipment/${encodeURIComponent(slugOrId)}/android-project`;
+    const res = await fetch(url, {
+      method: 'GET',
+      credentials: 'include',
+      headers: useAdminEndpoint ? buildAuthHeaders() : undefined,
+    });
+    if (!res.ok) {
+      const errData = await parseJsonResponseSafe<{ error?: string }>(
+        res,
+        `Falha ao gerar pacote Android (${res.status}).`
+      );
+      return {
+        ok: false,
+        error: errData.error || `Erro HTTP ${res.status} ao gerar pacote Android APK.`,
+      };
+    }
+    const blob = await res.blob();
+    const apkTarget = res.headers.get('X-Lion-APK-Target') || `Lion_${modelLabel || 'Equipamento'}.apk`;
+    const disp = res.headers.get('Content-Disposition') || '';
+    const match = disp.match(/filename="?([^"]+)"?/i);
+    const fallbackName = `Lion_${(modelLabel || slugOrId).replace(/[^a-zA-Z0-9._-]+/g, '_')}_Android_APK_Project.zip`;
+    const fileName = match?.[1] || fallbackName;
+
+    const blobUrl = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = blobUrl;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 2500);
+
+    return { ok: true, fileName, apkTarget };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha ao baixar pacote Android APK.',
     };
   }
 }

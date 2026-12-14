@@ -105,6 +105,7 @@ import {
 } from '../services/projectExportService';
 import { buildAppAssetUrl, getAuthBearerToken } from '../services/authService';
 import { Model3DLibraryModal } from './Model3DLibraryModal';
+import { Model3DManagerModal } from './Model3DManagerModal';
 import { InternalMediaViewerModal } from './InternalMediaViewerModal';
 import {
   inferModel3DCategory,
@@ -112,6 +113,13 @@ import {
   toEquipmentModel3DAsset,
   uploadAndRegisterLibraryModel3D,
 } from '../services/model3dLibraryService';
+import {
+  activateEquipment3DModel,
+  loadResolvedEquipment3DState,
+  ResolvedEquipment3DState,
+  resolveEquipment3DStateSync,
+  restoreOriginalEquipment3DModel,
+} from '../services/model3dManagerService';
 import { normalizeVoiceText } from '../services/voiceCommandService';
 import { useVoiceTrainingAssistant } from '../hooks/useVoiceTrainingAssistant';
 import { VoiceCommandsHelpPanel } from './VoiceCommandsHelpPanel';
@@ -325,6 +333,8 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
   const [pendingAction3D, setPendingAction3D] = useState<'fullscreen' | 'photo' | null>(null);
   const [scene3dLabOpen, setScene3dLabOpen] = useState(false);
   const [libraryModalOpen, setLibraryModalOpen] = useState(false);
+  const [modelManagerOpen, setModelManagerOpen] = useState(false);
+  const [resolved3DState, setResolved3DState] = useState<ResolvedEquipment3DState | null>(null);
   const [libraryModels, setLibraryModels] = useState<LibraryModel3DRecord[]>([]);
   const [mediaViewerItem, setMediaViewerItem] = useState<UnifiedMediaViewerItem | null>(null);
   const [sideMediaItem, setSideMediaItem] = useState<UnifiedMediaViewerItem | null>(null);
@@ -374,10 +384,17 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
         if (active) setLibraryModels(list);
       })
       .catch(() => undefined);
+    loadResolvedEquipment3DState(equipment)
+      .then((state) => {
+        if (active) setResolved3DState(state);
+      })
+      .catch(() => {
+        if (active) setResolved3DState(resolveEquipment3DStateSync(equipment, null));
+      });
     return () => {
       active = false;
     };
-  }, [equipment.id, equipment.model3DAssets?.length]);
+  }, [equipment.id, equipment.model3DAssets?.length, equipment.active3DAssetId, equipment.hideDefaultProceduralModel]);
 
   useEffect(() => {
     if (!pendingAction3D || viewMode !== '3d') return;
@@ -411,8 +428,11 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
     }
   }, [scopedEquipmentData]);
 
-  // Independent 3D assets list: only include procedural default if not excluded from main viewer
+  // Independent 3D assets list: merges central assets + per-equipment local IndexedDB overrides
   const assetsList: Model3DAsset[] = useMemo(() => {
+    if (resolved3DState && resolved3DState.equipmentId === equipment.id && resolved3DState.hasCustomOverride) {
+      return resolved3DState.effectiveAssets;
+    }
     const saved = equipment.model3DAssets || [];
     const filteredSaved = scopedEquipmentData
       ? saved.filter(
@@ -434,10 +454,12 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
       createdAt: equipment.updatedAt || new Date().toISOString(),
     };
     return [defaultEntry, ...filteredSaved];
-  }, [equipment, scopedEquipmentData]);
+  }, [equipment, scopedEquipmentData, resolved3DState]);
 
   const activeAssetId =
-    equipment.active3DAssetId === ''
+    resolved3DState && resolved3DState.equipmentId === equipment.id && resolved3DState.hasCustomOverride
+      ? resolved3DState.effectiveActiveAssetId
+      : equipment.active3DAssetId === ''
       ? ''
       : equipment.active3DAssetId || assetsList[0]?.id || '';
   const activeAsset = useMemo(
@@ -547,18 +569,24 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
 
   const handleRemoveCurrentModelFromView = async () => {
     const removingDefault = activeAsset?.id === DEFAULT_ASSET_ID;
-    await persistAssets(
-      assetsList,
-      '',
-      'Modelo 3D removido da visualização principal (arquivos preservados)',
-      removingDefault ? { hideDefaultProceduralModel: true } : undefined
-    );
+    const nextLocal = await activateEquipment3DModel(equipment, '').catch(() => null);
+    if (nextLocal) setResolved3DState(nextLocal);
+    if (canEditStudio && onUpdateEquipment) {
+      await persistAssets(
+        assetsList,
+        '',
+        'Modelo 3D removido da visualização principal (arquivos preservados)',
+        removingDefault ? { hideDefaultProceduralModel: true } : undefined
+      );
+    }
     setSelected3DHint(null);
     setSelectedComponentId(null);
-    onNotify?.('Visualização 3D limpa. Todos os arquivos continuam salvos na Biblioteca 3D.', 'info');
+    onNotify?.('Visualização 3D limpa. Todos os arquivos continuam salvos no Gerenciador 3D.', 'info');
   };
 
   const handleRestoreDefaultModel = async () => {
+    const nextLocal = await restoreOriginalEquipment3DModel(equipment).catch(() => null);
+    if (nextLocal) setResolved3DState(nextLocal);
     const hasDefault = assetsList.some((a) => a.id === DEFAULT_ASSET_ID);
     const nextAssets = hasDefault
       ? assetsList
@@ -572,9 +600,11 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
           },
           ...assetsList,
         ];
-    await persistAssets(nextAssets, DEFAULT_ASSET_ID, 'Modelo 3D padrão restaurado', {
-      hideDefaultProceduralModel: false,
-    });
+    if (canEditStudio && onUpdateEquipment) {
+      await persistAssets(nextAssets, DEFAULT_ASSET_ID, 'Modelo 3D padrão restaurado', {
+        hideDefaultProceduralModel: false,
+      });
+    }
     setViewMode('3d');
     onNotify?.('Modelo 3D padrão restaurado na tela.', 'success');
   };
@@ -1923,6 +1953,7 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
                     onPhotoCaptured={(dataUrl) => setCapturedPhotoUrl(dataUrl)}
                     onNotify={onNotify}
                     emptyScene={is3DStageEmpty}
+                    onOpenModelManager={() => setModelManagerOpen(true)}
                     onOpenLibrary={() => setLibraryModalOpen(true)}
                     onImport3DFile={(file) => {
                       processUploaded3DFile(file);
@@ -2097,6 +2128,14 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setModelManagerOpen(true)}
+                  className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#F28C28] hover:bg-[#e07d1d] text-[#101B2D] text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer shadow-sm"
+                >
+                  <Layers className="w-4 h-4" />
+                  Gerenciador de Modelos 3D
+                </button>
                 {equipment.hideDefaultProceduralModel && (
                   <button
                     type="button"
@@ -3788,6 +3827,20 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
           }
         }}
         onNotify={(msg, type) => onNotify?.(msg, type)}
+      />
+
+      <Model3DManagerModal
+        isOpen={modelManagerOpen}
+        equipment={equipment}
+        canSyncServer={canEditStudio}
+        onClose={() => setModelManagerOpen(false)}
+        onStateChanged={(nextResolved) => {
+          setResolved3DState(nextResolved);
+          setViewMode('3d');
+          getAllBinary3DAssetIdsLocal()
+            .then((ids) => setOffline3DCachedIds(new Set(ids)))
+            .catch(() => undefined);
+        }}
       />
 
       <InternalMediaViewerModal

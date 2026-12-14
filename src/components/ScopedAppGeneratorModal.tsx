@@ -22,7 +22,6 @@ import {
   X,
 } from 'lucide-react';
 import {
-  AppAccessMode,
   EquipmentModel,
   EquipmentSpecFieldKey,
   ScopedAppPackage,
@@ -30,13 +29,13 @@ import {
   ScopedEquipmentDataSelection,
   TechnicalCategory,
   TrainingContent,
-  UserRole,
 } from '../types/mining';
 import {
   applyScopedManifestToDocument,
   buildDefaultEquipmentDataSelection,
   countSelectedEquipmentDataItems,
   createScopedAppPackage,
+  downloadEquipmentAndroidProject,
   generatePublicationCode,
 } from '../services/scopedAppService';
 import { usePWAInstall } from './PWAInstallControl';
@@ -110,17 +109,10 @@ export const ScopedAppGeneratorModal: React.FC<ScopedAppGeneratorModalProps> = (
   );
   const [itemSearch, setItemSearch] = useState('');
   const [itemKindFilter, setItemKindFilter] = useState<'all' | 'manuals' | 'attachments' | 'links'>('all');
-  const [accessMode, setAccessMode] = useState<AppAccessMode>('public');
-  const [allowedRoles, setAllowedRoles] = useState<Array<UserRole | 'visitor'>>([
-    'admin',
-    'instructor',
-    'user',
-    'student',
-    'visitor',
-  ]);
   const [expiresAt, setExpiresAt] = useState('');
   const [published, setPublished] = useState(true);
   const [generating, setGenerating] = useState(false);
+  const [downloadingApk, setDownloadingApk] = useState(false);
   const [activePackage, setActivePackage] = useState<ScopedAppPackage | null>(null);
   const [copied, setCopied] = useState(false);
   const [showMobileInstallSteps, setShowMobileInstallSteps] = useState(false);
@@ -210,8 +202,6 @@ export const ScopedAppGeneratorModal: React.FC<ScopedAppGeneratorModalProps> = (
         setShortName(existing.shortName);
         setDescription(existing.description);
         setCustomAccent(existing.accentColor || accentColor);
-        setAccessMode((existing.accessMode as string) === 'restricted' ? 'public' : existing.accessMode || 'public');
-        setAllowedRoles(existing.allowedRoles?.length ? existing.allowedRoles : ['admin', 'instructor', 'user', 'student', 'visitor']);
         setExpiresAt(existing.expiresAt || '');
         setPublished(existing.published);
         setActivePackage(existing);
@@ -223,8 +213,6 @@ export const ScopedAppGeneratorModal: React.FC<ScopedAppGeneratorModalProps> = (
           `App dedicado para o equipamento ${eq.manufacturer} ${eq.model}: manuais, links do Google Drive e diagnósticos.`
         );
         setCustomAccent(accentColor || '#F28C28');
-        setAccessMode('public');
-        setAllowedRoles(['admin', 'instructor', 'user', 'student', 'visitor']);
         setExpiresAt('');
         setPublished(true);
         setActivePackage(null);
@@ -236,8 +224,6 @@ export const ScopedAppGeneratorModal: React.FC<ScopedAppGeneratorModalProps> = (
           `App técnico dedicado à categoria ${cat.name}: procedimentos, manuais e links de campo.`
         );
         setCustomAccent(accentColor || '#F28C28');
-        setAccessMode('public');
-        setAllowedRoles(['admin', 'instructor', 'user', 'student', 'visitor']);
         setExpiresAt('');
         setPublished(true);
         setActivePackage(null);
@@ -387,8 +373,8 @@ export const ScopedAppGeneratorModal: React.FC<ScopedAppGeneratorModalProps> = (
         selectedEquipmentData:
           scopeType === 'equipment' ? selectedEquipmentData : undefined,
         published,
-        accessMode,
-        allowedRoles,
+        accessMode: 'public',
+        allowedRoles: ['admin', 'instructor', 'user', 'student', 'visitor'],
         expiresAt: expiresAt.trim() || undefined,
         createdBy: userName,
       });
@@ -983,40 +969,21 @@ export const ScopedAppGeneratorModal: React.FC<ScopedAppGeneratorModalProps> = (
                   </span>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
-                  {[
-                    { id: 'public', label: 'Visitante / QR' },
-                    { id: 'authenticated', label: 'Login Google' },
-                    { id: 'private', label: 'Privado (Perfis)' },
-                  ].map((mode) => (
-                    <button
-                      key={mode.id}
-                      type="button"
-                      onClick={() => setAccessMode(mode.id as AppAccessMode)}
-                      className={`min-h-[36px] px-2 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer ${
-                        accessMode === mode.id
-                          ? 'bg-[#101B2D] text-[#F28C28] border-[#101B2D]'
-                          : 'bg-white dark:bg-[#131E2E] border-slate-200 dark:border-[#2A394E] text-slate-600 dark:text-[#9FB0C7]'
-                      }`}
-                    >
-                      {mode.label}
-                    </button>
-                  ))}
+                <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/60 text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
+                  Acesso Livre Direto — abre imediatamente sem login, senha ou conta Google.
                 </div>
 
-                {accessMode !== 'public' && (
-                  <div className="pt-1">
-                    <label className="text-[11px] font-semibold block mb-1">
-                      Validade do Link (opcional)
-                    </label>
-                    <input
-                      type="date"
-                      value={expiresAt}
-                      onChange={(e) => setExpiresAt(e.target.value)}
-                      className="w-full min-h-[38px] px-2.5 rounded-lg border border-slate-200 dark:border-[#2A394E] bg-white dark:bg-[#131E2E] text-xs"
-                    />
-                  </div>
-                )}
+                <div>
+                  <label className="text-[11px] font-semibold block mb-1">
+                    Validade do Link (opcional)
+                  </label>
+                  <input
+                    type="date"
+                    value={expiresAt}
+                    onChange={(e) => setExpiresAt(e.target.value)}
+                    className="w-full min-h-[38px] px-2.5 rounded-lg border border-slate-200 dark:border-[#2A394E] bg-white dark:bg-[#131E2E] text-xs"
+                  />
+                </div>
 
                 <label className="inline-flex items-center gap-2 text-xs font-semibold cursor-pointer">
                   <input
@@ -1180,6 +1147,29 @@ export const ScopedAppGeneratorModal: React.FC<ScopedAppGeneratorModalProps> = (
                     >
                       <ExternalLink className="w-3.5 h-3.5 text-[#F28C28]" />
                       Abrir App Gerado Agora
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={downloadingApk}
+                      onClick={async () => {
+                        setDownloadingApk(true);
+                        try {
+                          const label = selectedEquipment?.model || activePackage.shortName;
+                          const res = await downloadEquipmentAndroidProject(activePackage.id, label, true);
+                          if (res.ok) {
+                            onNotify(`Projeto APK (${res.apkTarget}) baixado!`, 'success');
+                          } else {
+                            onNotify(res.error || 'Erro ao gerar pacote APK Android.', 'error');
+                          }
+                        } finally {
+                          setDownloadingApk(false);
+                        }
+                      }}
+                      className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-[#101B2D] hover:bg-[#202A36] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <Download className="w-3.5 h-3.5 text-[#F28C28]" />
+                      {downloadingApk ? 'Gerando Projeto APK...' : 'Baixar Projeto APK Android (.zip)'}
                     </button>
                   </div>
                 </>

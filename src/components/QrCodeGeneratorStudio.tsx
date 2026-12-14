@@ -21,6 +21,7 @@ import {
   generateQrCodeDataUrl,
   generateQrCodeSvg,
 } from '../services/qrService';
+import { downloadEquipmentAndroidProject } from '../services/scopedAppService';
 import { validateSafeUrl } from '../utils/security';
 
 export type QrTargetKind = 'app' | 'equipment' | 'component' | 'content' | 'custom';
@@ -173,8 +174,8 @@ export const QrCodeGeneratorStudio: React.FC<QrCodeGeneratorStudioProps> = ({
       return {
         url: `${origin}/equipment/${encodeURIComponent(activeApp.slug)}`,
         label: activeApp.appName,
-        subtitle: `${activeApp.publicationCode ? `${activeApp.publicationCode} · ` : ''}Aplicativo Individual · v${activeApp.version}`,
-        isRestricted: activeApp.accessMode !== 'public',
+        subtitle: `${activeApp.publicationCode ? `${activeApp.publicationCode} · ` : ''}Acesso Livre Direto · v${activeApp.version}`,
+        isRestricted: false,
         isRevoked: !activeApp.published,
       };
     }
@@ -188,9 +189,9 @@ export const QrCodeGeneratorStudio: React.FC<QrCodeGeneratorStudioProps> = ({
           : `${origin}/?equipment=${encodeURIComponent(activeEquipment.id)}`,
         label: `${activeEquipment.manufacturer} ${activeEquipment.model}`,
         subtitle: linkedApp
-          ? `App Exclusivo ${linkedApp.publicationCode || linkedApp.slug} · ${activeEquipment.category}`
+          ? `App Exclusivo ${linkedApp.publicationCode || linkedApp.slug} · Acesso Livre`
           : `Equipamento Central (Requer Admin) · ${activeEquipment.category}`,
-        isRestricted: !linkedApp || linkedApp.accessMode !== 'public',
+        isRestricted: !linkedApp,
         isRevoked: false,
       };
     }
@@ -576,7 +577,7 @@ export const QrCodeGeneratorStudio: React.FC<QrCodeGeneratorStudioProps> = ({
               <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 text-xs text-amber-800 dark:text-amber-300 flex items-start gap-2">
                 <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>
-                  Este destino possui controle de acesso, login obrigatório ou PIN. O QR Code direciona para o endereço exclusivo, mas nunca ignora a validação no servidor.
+                  Este destino aponta para a plataforma central administrativa. Para acesso livre direto em campo sem login, gere/vincule um Aplicativo Individual para este equipamento.
                 </span>
               </div>
             )}
@@ -666,6 +667,30 @@ export const QrCodeGeneratorStudio: React.FC<QrCodeGeneratorStudioProps> = ({
               Regenerar QR
             </button>
           </div>
+
+          {(targetKind === 'app' && activeApp) || (targetKind === 'equipment' && activeEquipment && apps.some((a) => a.scopeType === 'equipment' && a.targetId === activeEquipment.id && a.published)) ? (
+            <button
+              type="button"
+              onClick={async () => {
+                const targetApp =
+                  targetKind === 'app'
+                    ? activeApp
+                    : apps.find((a) => a.scopeType === 'equipment' && a.targetId === activeEquipment?.id && a.published);
+                if (!targetApp) return;
+                const modelLbl = activeEquipment?.model || targetApp.shortName || targetApp.slug;
+                const res = await downloadEquipmentAndroidProject(targetApp.id, modelLbl, true);
+                if (res.ok) {
+                  onNotify?.(`Pacote Android (${res.apkTarget}) baixado!`, 'success');
+                } else {
+                  onNotify?.(res.error || 'Falha ao exportar pacote Android APK.', 'error');
+                }
+              }}
+              className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-[#101B2D] hover:bg-[#202A36] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer print:hidden"
+            >
+              <Smartphone className="w-4 h-4 text-[#F28C28]" />
+              Exportar Projeto APK Android deste Equipamento
+            </button>
+          ) : null}
         </div>
       </div>
     </div>

@@ -181,6 +181,46 @@ export interface Model3DAsset {
   createdAt: string;
 }
 
+export type Equipment3DModelRole = 'original' | 'custom' | 'component' | 'complementary';
+
+export type Equipment3DModelSource = 'builtin' | 'device' | 'google_drive' | 'library';
+
+export interface LocalEquipment3DModelRecord {
+  id: string;
+  equipmentId: string;
+  equipmentLabel: string;
+  name: string;
+  fileName: string;
+  format: 'glb' | 'gltf' | 'stl' | 'obj';
+  sizeBytes: number;
+  source: Equipment3DModelSource;
+  role: Equipment3DModelRole;
+  isDefault: boolean;
+  installedOffline: boolean;
+  sha256?: string;
+  meshCount?: number;
+  materialCount?: number;
+  textureCount?: number;
+  triangleCount?: number;
+  partNames?: string[];
+  driveFileId?: string;
+  driveFolderId?: string;
+  fileServerUrl?: string;
+  fileDataUrl?: string;
+  importedAt: string;
+  updatedAt: string;
+}
+
+export interface Equipment3DOverrideState {
+  equipmentId: string;
+  activeModelId: string | null;
+  defaultModelId: string | null;
+  hideOriginalModel: boolean;
+  driveFolderUrl?: string;
+  models: LocalEquipment3DModelRecord[];
+  updatedAt: string;
+}
+
 export type Model3DCategoryKey =
   | 'excavators'
   | 'trucks'

@@ -1,5 +1,6 @@
 import {
   AuditLogEntry,
+  Equipment3DOverrideState,
   EquipmentModel,
   LibraryModel3DRecord,
   Model3DCategoryKey,
@@ -15,7 +16,7 @@ import {
 } from '../constants/defaults';
 
 const DB_NAME = 'lion_mining_db';
-const DB_VERSION = 4;
+const DB_VERSION = 6;
 const OPEN_TIMEOUT_MS = 3500;
 const TX_TIMEOUT_MS = 4500;
 
@@ -29,6 +30,8 @@ const STORES = {
   OFFLINE_CACHE: 'offlineCache',
   ASSETS_3D_BLOB: 'assets3dBlob',
   LIBRARY_META: 'libraryMeta',
+  ISOLATED_BUNDLES: 'isolatedBundles',
+  EQUIPMENT_3D_OVERRIDES: 'equipment3dOverrides',
 } as const;
 
 export interface LibraryCacheMetadata {
@@ -73,6 +76,12 @@ function getMemoryBucket(storeName: string): Map<string, unknown> {
 function getKeyFieldForStore(storeName: string): string {
   if (storeName === STORES.OFFLINE_CACHE || storeName === STORES.LIBRARY_META) {
     return 'key';
+  }
+  if (storeName === STORES.ISOLATED_BUNDLES) {
+    return 'slug';
+  }
+  if (storeName === STORES.EQUIPMENT_3D_OVERRIDES) {
+    return 'equipmentId';
   }
   return 'id';
 }
@@ -285,6 +294,13 @@ function ensureAllObjectStores(db: IDBDatabase): void {
   }
   if (!db.objectStoreNames.contains(STORES.LIBRARY_META)) {
     db.createObjectStore(STORES.LIBRARY_META, { keyPath: 'key' });
+  }
+  if (!db.objectStoreNames.contains(STORES.ISOLATED_BUNDLES)) {
+    const store = db.createObjectStore(STORES.ISOLATED_BUNDLES, { keyPath: 'slug' });
+    store.createIndex('appId', 'appId', { unique: false });
+  }
+  if (!db.objectStoreNames.contains(STORES.EQUIPMENT_3D_OVERRIDES)) {
+    db.createObjectStore(STORES.EQUIPMENT_3D_OVERRIDES, { keyPath: 'equipmentId' });
   }
 }
 
@@ -1015,3 +1031,130 @@ export async function replaceLibraryModels3DLocal(items: LibraryModel3DRecord[])
     .filter((m): m is LibraryModel3DRecord => m !== null);
   await replaceStoreContents(STORES.MODELS_3D_LIBRARY, clean);
 }
+
+export interface StoredIsolatedAppBundle {
+  slug: string;
+  appId: string;
+  bundle: unknown;
+  savedAt: string;
+}
+
+export async function saveIsolatedAppBundleLocal(
+  slug: string,
+  appId: string,
+  bundle: unknown
+): Promise<void> {
+  const cleanSlug = slug.trim().toLowerCase();
+  if (!cleanSlug) return;
+  const record: StoredIsolatedAppBundle = {
+    slug: cleanSlug,
+    appId: appId.trim() || cleanSlug,
+    bundle,
+    savedAt: new Date().toISOString(),
+  };
+  await putInStore(STORES.ISOLATED_BUNDLES, record);
+}
+
+export async function getIsolatedAppBundleLocal<T = unknown>(
+  slugOrId: string
+): Promise<T | null> {
+  const key = slugOrId.trim().toLowerCase();
+  if (!key) return null;
+  const all = await getAllFromStore<StoredIsolatedAppBundle>(STORES.ISOLATED_BUNDLES);
+  const found = all.find(
+    (entry) =>
+      entry &&
+      (String(entry.slug || '').toLowerCase() === key ||
+        String(entry.appId || '').toLowerCase() === key)
+  );
+  return found && found.bundle ? (found.bundle as T) : null;
+}
+
+export async function listIsolatedAppBundlesLocal(): Promise<StoredIsolatedAppBundle[]> {
+  const all = await getAllFromStore<StoredIsolatedAppBundle>(STORES.ISOLATED_BUNDLES);
+  return all.filter((entry) => Boolean(entry && entry.slug && entry.bundle));
+}
+
+export async function getEquipment3DOverrideLocal(
+  equipmentId: string
+): Promise<Equipment3DOverrideState | null> {
+  const cleanId = equipmentId.trim();
+  if (!cleanId) return null;
+  return runReadTransaction<Equipment3DOverrideState | null>(
+    STORES.EQUIPMENT_3D_OVERRIDES,
+    (store, finish) => {
+      const req = store.get(cleanId);
+      req.onsuccess = () => finish((req.result as Equipment3DOverrideState | undefined) ?? null);
+      req.onerror = () => finish(null);
+    },
+    () =>
+      (getMemoryBucket(STORES.EQUIPMENT_3D_OVERRIDES).get(cleanId) as
+        | Equipment3DOverrideState
+        | undefined) ?? null
+  );
+}
+
+export async function saveEquipment3DOverrideLocal(
+  state: Equipment3DOverrideState
+): Promise<void> {
+  if (!state || !state.equipmentId.trim()) return;
+  await putInStore(STORES.EQUIPMENT_3D_OVERRIDES, {
+    ...state,
+    equipmentId: state.equipmentId.trim(),
+    updatedAt: state.updatedAt || new Date().toISOString(),
+  });
+}
+
+export async function deleteEquipment3DOverrideLocal(equipmentId: string): Promise<void> {
+  const cleanId = equipmentId.trim();
+  if (!cleanId) return;
+  await deleteFromStore(STORES.EQUIPMENT_3D_OVERRIDES, cleanId);
+}
+
+export async function getAllEquipment3DOverridesLocal(): Promise<Equipment3DOverrideState[]> {
+  return getAllFromStore<Equipment3DOverrideState>(STORES.EQUIPMENT_3D_OVERRIDES);
+}
+
+export interface StorageQuotaStatus {
+  persisted: boolean;
+  usageBytes: number;
+  quotaBytes: number;
+  supported: boolean;
+}
+
+export async function requestPersistentStorageAndEstimate(): Promise<StorageQuotaStatus> {
+  if (typeof navigator === 'undefined' || !navigator.storage) {
+    return { persisted: false, usageBytes: 0, quotaBytes: 0, supported: false };
+  }
+  let persisted = false;
+  try {
+    if (typeof navigator.storage.persisted === 'function') {
+      persisted = await navigator.storage.persisted();
+    }
+    if (!persisted && typeof navigator.storage.persist === 'function') {
+      persisted = await navigator.storage.persist();
+    }
+  } catch {
+    persisted = false;
+  }
+
+  let usageBytes = 0;
+  let quotaBytes = 0;
+  try {
+    if (typeof navigator.storage.estimate === 'function') {
+      const est = await navigator.storage.estimate();
+      usageBytes = Number(est.usage || 0);
+      quotaBytes = Number(est.quota || 0);
+    }
+  } catch {
+    // ignore estimate errors
+  }
+
+  return {
+    persisted,
+    usageBytes,
+    quotaBytes,
+    supported: true,
+  };
+}
+

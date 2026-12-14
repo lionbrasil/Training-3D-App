@@ -233,6 +233,7 @@ interface Equipment3DViewerProps {
   onAssetCachedOffline?: (assetId: string) => void;
   emptyScene?: boolean;
   onOpenLibrary?: () => void;
+  onOpenModelManager?: () => void;
   onImport3DFile?: (file: File) => void;
   onRemoveCurrentModel?: () => void;
   onToggleVoice?: () => void;
@@ -2252,6 +2253,11 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
             // ignore redundant dispose
           }
         });
+        try {
+          gl.renderLists?.dispose();
+        } catch {
+          // ignore renderLists dispose errors
+        }
       };
     }
 
@@ -2267,10 +2273,18 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
           // ignore redundant dispose
         }
       });
+      try {
+        gl.renderLists?.dispose();
+      } catch {
+        // ignore renderLists dispose errors
+      }
     };
   }, [
     modelType,
     activeAsset?.id,
+    activeAsset?.fileName,
+    activeAsset?.fileSize,
+    activeAsset?.createdAt,
     activeAsset?.fileDataUrl,
     activeAsset?.fileServerUrl,
     activeAsset?.hasLocalBlob,
@@ -2280,6 +2294,7 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
     isSoftwareGl,
     loadRetryKey,
     emptyScene,
+    gl,
   ]);
 
   // Real-Time R3F Frame Loop: Kinematics, AutoCycle, Exploded View, Smooth Camera Presets & On-Demand Invalidation
@@ -2850,6 +2865,7 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
   onAssetCachedOffline,
   emptyScene = false,
   onOpenLibrary,
+  onOpenModelManager,
   onImport3DFile,
   onRemoveCurrentModel,
   onToggleVoice,
@@ -4829,13 +4845,23 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
               </p>
             </div>
             <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              {onOpenModelManager && (
+                <button
+                  type="button"
+                  onClick={onOpenModelManager}
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-[#F28C28] hover:bg-[#e07d1d] text-[#101B2D] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Layers className="w-4 h-4" />
+                  Gerenciador 3D
+                </button>
+              )}
               {onOpenLibrary && (
                 <button
                   type="button"
                   onClick={onOpenLibrary}
-                  className="min-h-[44px] px-4 py-2 rounded-xl bg-[#F28C28] hover:bg-[#e07d1d] text-[#101B2D] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-[#1B2738] hover:bg-[#26364c] border border-white/15 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <FolderOpen className="w-4 h-4" />
+                  <FolderOpen className="w-4 h-4 text-[#F28C28]" />
                   Abrir Biblioteca 3D
                 </button>
               )}
@@ -5273,6 +5299,17 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
                 : voiceActive
                 ? 'Ouvindo...'
                 : 'Voz 3D'}
+            </button>
+          )}
+          {onOpenModelManager && (
+            <button
+              type="button"
+              onClick={onOpenModelManager}
+              className="min-h-[34px] px-2.5 py-1 rounded-md text-[11px] font-bold inline-flex items-center gap-1 text-slate-950 bg-[#F28C28] hover:bg-[#e07d1d] cursor-pointer"
+              title="Abrir Gerenciador de Modelos 3D (Dispositivo e Google Drive)"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              Gerenciador 3D
             </button>
           )}
           {onOpenLibrary && (

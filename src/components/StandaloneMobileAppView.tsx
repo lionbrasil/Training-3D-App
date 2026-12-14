@@ -28,6 +28,7 @@ import {
   MicOff,
   Play,
   QrCode,
+  RefreshCw,
   RotateCcw,
   Share2,
   ShieldCheck,
@@ -78,6 +79,7 @@ import { InteractiveObjectContentModal } from './AnnotationObjectInspector';
 import { DEFAULT_INTERACTION_SETTINGS } from '../services/handTrackingService';
 import { useOnlineStatus, usePWAInstall } from './PWAInstallControl';
 import { InternalMediaViewerModal } from './InternalMediaViewerModal';
+import { Model3DManagerModal } from './Model3DManagerModal';
 import { useVoiceTrainingAssistant } from '../hooks/useVoiceTrainingAssistant';
 import { VoiceCommandsHelpPanel } from './VoiceCommandsHelpPanel';
 import {
@@ -88,6 +90,11 @@ import {
   isVideoLikeUrl,
   resolveComponentAttachmentToMediaItem,
 } from '../utils/mediaEmbedUtils';
+import {
+  loadResolvedEquipment3DState,
+  ResolvedEquipment3DState,
+  resolveEquipment3DStateSync,
+} from '../services/model3dManagerService';
 
 type ClientAppViewSection =
   | 'home'
@@ -115,6 +122,7 @@ interface StandaloneMobileAppViewProps {
   onBackToVisitorPortal?: () => void;
   backButtonLabel?: string;
   onUpdateEquipment: (eq: EquipmentModel, auditAction?: string) => Promise<void>;
+  onRefreshOfflineBundle?: () => Promise<boolean>;
   onOpenDetail: (content: TrainingContent) => void;
   onNotify: (msg: string, type?: 'success' | 'error' | 'info') => void;
   onAccessTracked?: (log: AppAccessLogEntry, nextCount?: number) => void;
@@ -146,6 +154,7 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
   onBackToVisitorPortal,
   backButtonLabel,
   onUpdateEquipment,
+  onRefreshOfflineBundle,
   onOpenDetail,
   onNotify,
   onAccessTracked,
@@ -161,6 +170,8 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
   const viewerRef = useRef<Equipment3DViewerHandle | null>(null);
   const splitWorkspaceRef = useRef<HTMLDivElement | null>(null);
   const [selected3DAssetId, setSelected3DAssetId] = useState<string>('');
+  const [resolved3DState, setResolved3DState] = useState<ResolvedEquipment3DState | null>(null);
+  const [modelManagerOpen, setModelManagerOpen] = useState(false);
   const [detectedComponents, setDetectedComponents] = useState<DetectedComponentInfo[]>([]);
   const [selectedComponentId, setSelectedComponentId] = useState<string | null>(null);
   const [inspectionOpen, setInspectionOpen] = useState(false);
@@ -223,17 +234,56 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
   const effectiveTrainingProject = linkedEquipment?.trainingProject;
 
   useEffect(() => {
-    if (resources.model3DAssets.length > 0) {
+    if (!linkedEquipment) {
+      setResolved3DState(null);
+      return;
+    }
+    let active = true;
+    loadResolvedEquipment3DState(linkedEquipment)
+      .then((state) => {
+        if (active) setResolved3DState(state);
+      })
+      .catch(() => {
+        if (active) setResolved3DState(resolveEquipment3DStateSync(linkedEquipment, null));
+      });
+    return () => {
+      active = false;
+    };
+  }, [linkedEquipment]);
+
+  const effective3DAssets = useMemo(() => {
+    if (
+      resolved3DState &&
+      linkedEquipment &&
+      resolved3DState.equipmentId === linkedEquipment.id &&
+      resolved3DState.hasCustomOverride
+    ) {
+      return resolved3DState.effectiveAssets;
+    }
+    return resources.model3DAssets;
+  }, [resolved3DState, linkedEquipment, resources.model3DAssets]);
+
+  useEffect(() => {
+    if (
+      resolved3DState &&
+      linkedEquipment &&
+      resolved3DState.equipmentId === linkedEquipment.id &&
+      resolved3DState.hasCustomOverride
+    ) {
+      setSelected3DAssetId(resolved3DState.effectiveActiveAssetId);
+      return;
+    }
+    if (effective3DAssets.length > 0) {
       const def =
         linkedEquipment?.active3DAssetId &&
-        resources.model3DAssets.some((a) => a.id === linkedEquipment.active3DAssetId)
+        effective3DAssets.some((a) => a.id === linkedEquipment.active3DAssetId)
           ? linkedEquipment.active3DAssetId
-          : resources.model3DAssets[0].id;
+          : effective3DAssets[0].id;
       setSelected3DAssetId(def);
     } else {
       setSelected3DAssetId('');
     }
-  }, [resources.model3DAssets, linkedEquipment?.active3DAssetId]);
+  }, [effective3DAssets, linkedEquipment, resolved3DState]);
 
   // Check expiration & role permission
   const isExpired = useMemo(() => {
@@ -242,18 +292,6 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
     return !Number.isNaN(t) && Date.now() > t;
   }, [pkg.expiresAt]);
 
-  const roleAllowed = useMemo(() => {
-    if (isPreviewMode || pkg.accessMode === 'public') return true;
-    if (pkg.accessMode === 'authenticated') {
-      return userRole !== 'visitor';
-    }
-    return (
-      pkg.allowedRoles.includes(userRole) ||
-      (userRole === 'user' && pkg.allowedRoles.includes('student')) ||
-      (userRole === 'student' && pkg.allowedRoles.includes('user'))
-    );
-  }, [isPreviewMode, pkg.accessMode, pkg.allowedRoles, userRole]);
-
   const accessBlockedReason = useMemo(() => {
     if (!pkg.published && !isPreviewMode) {
       return 'Este aplicativo está temporariamente despublicado ou foi revogado pelo administrador.';
@@ -261,11 +299,8 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
     if (isExpired && !isPreviewMode) {
       return 'O link exclusivo de acesso deste aplicativo expirou.';
     }
-    if (!roleAllowed) {
-      return 'Seu perfil atual não possui permissão para acessar este aplicativo privado.';
-    }
     return null;
-  }, [pkg.published, isPreviewMode, isExpired, roleAllowed]);
+  }, [pkg.published, isPreviewMode, isExpired]);
 
   const effectiveWorkspaceMode: 'student' | 'instructor' =
     userRole === 'admin' && isPreviewMode ? 'instructor' : 'student';
@@ -382,17 +417,29 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
     [pubSections.imageGallery, linkedEquipment?.galleryImages]
   );
 
-  const active3DAsset = useMemo(
-    () =>
-      pubSections.model3d
-        ? resources.model3DAssets.find((a) => a.id === selected3DAssetId) ||
-          resources.model3DAssets[0] ||
-          null
-        : null,
-    [pubSections.model3d, resources.model3DAssets, selected3DAssetId]
-  );
+  const active3DAsset = useMemo(() => {
+    if (!pubSections.model3d) return null;
+    if (
+      resolved3DState &&
+      linkedEquipment &&
+      resolved3DState.equipmentId === linkedEquipment.id &&
+      resolved3DState.hasCustomOverride &&
+      resolved3DState.effectiveHideOriginal &&
+      effective3DAssets.length === 0
+    ) {
+      return null;
+    }
+    if (!selected3DAssetId && resolved3DState?.effectiveHideOriginal) {
+      return null;
+    }
+    return (
+      effective3DAssets.find((a) => a.id === selected3DAssetId) ||
+      effective3DAssets[0] ||
+      null
+    );
+  }, [pubSections.model3d, effective3DAssets, selected3DAssetId, resolved3DState, linkedEquipment]);
 
-  const hasModel3D = pubSections.model3d && resources.model3DAssets.length > 0 && active3DAsset !== null;
+  const hasModel3D = pubSections.model3d && Boolean(linkedEquipment) && (effective3DAssets.length > 0 || Boolean(resolved3DState?.hasCustomOverride));
 
   const generalInfoText = useMemo(() => {
     if (!pubSections.generalInfo) return '';
@@ -984,6 +1031,35 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
       `${savedCount} item(ns) armazenado(s) localmente para uso offline! Links externos continuam dependendo de internet.`,
       'success'
     );
+  };
+
+  const [refreshingOnlineSync, setRefreshingOnlineSync] = useState(false);
+
+  const handleRefreshOnlineContentPreservingOffline = async () => {
+    if (!isOnline) {
+      onNotify('Você está offline. Os dados salvos localmente continuam disponíveis normalmente.', 'info');
+      return;
+    }
+    setRefreshingOnlineSync(true);
+    try {
+      let updated = false;
+      if (onRefreshOfflineBundle) {
+        updated = await onRefreshOfflineBundle();
+      }
+      if (updated) {
+        onNotify(
+          'Conteúdo atualizado com a versão mais recente publicada. Seus arquivos e modelos 3D offline foram preservados.',
+          'success'
+        );
+      } else {
+        onNotify(
+          'Não foi possível atualizar agora. Os arquivos já salvos offline permaneceram intactos.',
+          'info'
+        );
+      }
+    } finally {
+      setRefreshingOnlineSync(false);
+    }
   };
 
   const handleShareApp = async () => {
@@ -1921,12 +1997,22 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
                   <HelpCircle className="w-3.5 h-3.5 text-[#F28C28]" />
                   Ajuda Voz
                 </button>
+                {linkedEquipment && (
+                  <button
+                    type="button"
+                    onClick={() => setModelManagerOpen(true)}
+                    className="min-h-[44px] px-3.5 py-1.5 rounded-xl bg-[#F28C28] hover:bg-[#e07d1d] text-[#101B2D] text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer shadow-sm"
+                  >
+                    <Layers className="w-4 h-4" />
+                    Gerenciador 3D
+                  </button>
+                )}
               </div>
             </div>
 
-            {resources.model3DAssets.length > 1 && (
+            {effective3DAssets.length > 1 && (
               <div className="flex flex-wrap gap-2">
-                {resources.model3DAssets.map((asset) => {
+                {effective3DAssets.map((asset) => {
                   const offlineInfo = resolveAssetOfflineAvailability(asset, cached3DAssetIds);
                   return (
                     <button
@@ -2002,6 +2088,7 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
                     manufacturer={linkedEquipment?.manufacturer || ''}
                     activeAsset={active3DAsset}
                     emptyScene={!active3DAsset}
+                    onOpenModelManager={linkedEquipment ? () => setModelManagerOpen(true) : undefined}
                     scene3DImages={linkedEquipment?.scene3DImages}
                     componentsMeta={pubSections.components ? effectiveTrainingProject?.components : {}}
                     annotations={pubSections.components ? effectiveTrainingProject?.annotations : []}
@@ -2637,17 +2724,31 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
                 </span>
               </div>
 
-              <button
-                type="button"
-                onClick={handleDownloadOfflinePackage}
-                disabled={offlineDownloading}
-                className="min-h-[44px] px-4 rounded-xl bg-[#F28C28] hover:bg-[#e07d1d] text-[#101B2D] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-              >
-                <Download className="w-4 h-4" />
-                {offlineDownloading
-                  ? 'Baixando pacote offline...'
-                  : `Salvar Offline (${offlineSelectedIds.length + resources.model3DAssets.length} item(ns))`}
-              </button>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={handleDownloadOfflinePackage}
+                  disabled={offlineDownloading}
+                  className="min-h-[44px] px-4 rounded-xl bg-[#F28C28] hover:bg-[#e07d1d] text-[#101B2D] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <Download className="w-4 h-4" />
+                  {offlineDownloading
+                    ? 'Baixando pacote offline...'
+                    : `Salvar Offline (${offlineSelectedIds.length + resources.model3DAssets.length} item(ns))`}
+                </button>
+
+                {onRefreshOfflineBundle && (
+                  <button
+                    type="button"
+                    onClick={handleRefreshOnlineContentPreservingOffline}
+                    disabled={refreshingOnlineSync || !isOnline}
+                    className="min-h-[44px] px-4 rounded-xl bg-[#101B2D] hover:bg-[#202A36] text-white border border-slate-300 dark:border-[#2A394E] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-4 h-4 text-[#F28C28] ${refreshingOnlineSync ? 'animate-spin' : ''}`} />
+                    {refreshingOnlineSync ? 'Sincronizando...' : 'Atualizar Online (Preserva Offline)'}
+                  </button>
+                )}
+              </div>
             </div>
 
             {resources.scopedContents.length > 0 && (
@@ -2864,6 +2965,23 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
         onStopSpeaking={() => stopSpeakingNow()}
         onSubmitCommandText={(txt) => submitVoiceText(txt)}
       />
+
+      {linkedEquipment && (
+        <Model3DManagerModal
+          isOpen={modelManagerOpen}
+          equipment={linkedEquipment}
+          appId={pkg.id}
+          canSyncServer={false}
+          onClose={() => setModelManagerOpen(false)}
+          onStateChanged={(nextResolved) => {
+            setResolved3DState(nextResolved);
+            setSelected3DAssetId(nextResolved.effectiveActiveAssetId);
+            getAllBinary3DAssetIdsLocal()
+              .then((ids) => setCached3DAssetIds(new Set(ids)))
+              .catch(() => undefined);
+          }}
+        />
+      )}
     </div>
   );
 };

@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   ExternalLink,
   Globe,
-  GraduationCap,
   Lock,
   LogOut,
   RefreshCw,
@@ -79,15 +78,15 @@ export const CentralAuthGate: React.FC<CentralAuthGateProps> = ({
     );
   }, [visitorApps, visitorSearch]);
 
-  const handlePasswordlessGoogleSignIn = async (intent: 'admin' | 'student') => {
+  const handlePasswordlessGoogleSignIn = async () => {
     setErrorMsg(null);
     setLoading(true);
     try {
       const { idToken } = await signInWithGoogleForPlatform();
       const { session: next } = await authenticateWithFirebaseIdToken(idToken);
-      if (intent === 'admin' && !canAccessCentralPlatform(next.role)) {
+      if (!canAccessCentralPlatform(next.role)) {
         setErrorMsg(
-          `A conta ${next.email || next.name} possui perfil Visitante/Aluno e não tem acesso à plataforma central. Abaixo estão disponíveis apenas os aplicativos individuais liberados pelo Administrador.`
+          `A conta ${next.email || next.name} possui perfil Visitante/Aluno e não tem acesso à plataforma central. Utilize diretamente os aplicativos individuais por equipamento.`
         );
       }
       onAuthenticated(next);
@@ -176,12 +175,7 @@ export const CentralAuthGate: React.FC<CentralAuthGateProps> = ({
       ) : (
         <div className="space-y-2.5 max-h-[380px] overflow-y-auto pr-1">
           {filteredVisitorApps.map((app) => {
-            const accessLabel =
-              app.accessMode === 'authenticated'
-                ? 'Requer Login Aluno'
-                : app.accessMode === 'private'
-                ? 'Privado Autorizado'
-                : 'Acesso Livre';
+            const accessLabel = 'Acesso Livre Direto';
 
             return (
               <div
@@ -220,23 +214,6 @@ export const CentralAuthGate: React.FC<CentralAuthGateProps> = ({
               </div>
             );
           })}
-        </div>
-      )}
-
-      {!session.authenticated && (
-        <div className="pt-3 border-t border-[#202A36] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-          <p className="text-[11px] text-slate-400 leading-snug">
-            Aluno com aplicativo privado autorizado? Entre sem senha com sua conta Google:
-          </p>
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() => handlePasswordlessGoogleSignIn('student')}
-            className="min-h-[38px] px-3 rounded-lg bg-[#1B2738] hover:bg-[#233247] border border-[#2A394E] text-[11px] font-semibold text-white inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-60"
-          >
-            <GraduationCap className="w-3.5 h-3.5 text-[#F28C28]" />
-            Entrar como Aluno (Google)
-          </button>
         </div>
       )}
     </div>
@@ -359,7 +336,7 @@ export const CentralAuthGate: React.FC<CentralAuthGateProps> = ({
               <button
                 type="button"
                 disabled={loading}
-                onClick={() => handlePasswordlessGoogleSignIn('admin')}
+                onClick={handlePasswordlessGoogleSignIn}
                 className="w-full min-h-[48px] rounded-xl bg-[#F28C28] hover:bg-[#e07d1d] text-[#101B2D] text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 shadow-lg"
               >
                 <ShieldCheck className="w-4 h-4" />

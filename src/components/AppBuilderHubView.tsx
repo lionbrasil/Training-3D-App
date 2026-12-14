@@ -34,7 +34,6 @@ import {
 } from 'lucide-react';
 import {
   AppAccessLogEntry,
-  AppAccessMode,
   AppExternalLinkItem,
   AppModuleSectionId,
   EquipmentModel,
@@ -51,6 +50,8 @@ import {
   buildAppExclusiveUrl,
   buildDefaultEquipmentDataSelection,
   createScopedAppPackage,
+  downloadEquipmentAndroidProject,
+  ensureAllEquipmentAppsOnServer,
   generatePublicationCode,
   slugifyAppName,
 } from '../services/scopedAppService';
@@ -84,6 +85,7 @@ interface AppBuilderHubViewProps {
   accentColor: string;
   canManageApps: boolean;
   onSaveApp: (pkg: ScopedAppPackage, saveMode?: 'draft' | 'publish') => Promise<ScopedAppPackage | void>;
+  onAppsReplaced?: (apps: ScopedAppPackage[]) => void;
   onMutatePublication?: (
     appId: string,
     action: 'publish' | 'unpublish' | 'reactivate' | 'revoke'
@@ -117,6 +119,7 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
   canManageApps,
   accentColor,
   onSaveApp,
+  onAppsReplaced,
   onMutatePublication,
   onEditEquipment,
   onDeleteApp,
@@ -157,17 +160,11 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
   const [externalLinks, setExternalLinks] = useState<AppExternalLinkItem[]>([]);
   const [newExtTitle, setNewExtTitle] = useState('');
   const [newExtUrl, setNewExtUrl] = useState('');
-  const [accessMode, setAccessMode] = useState<AppAccessMode>('public');
-  const [allowedRoles, setAllowedRoles] = useState<Array<UserRole | 'visitor'>>([
-    'admin',
-    'instructor',
-    'user',
-    'student',
-    'visitor',
-  ]);
   const [expiresAt, setExpiresAt] = useState('');
   const [published, setPublished] = useState(true);
   const [savingApp, setSavingApp] = useState(false);
+  const [apkDownloadingId, setApkDownloadingId] = useState<string | null>(null);
+  const [batchGenerating, setBatchGenerating] = useState(false);
 
   const nonHiddenContents = useMemo(() => contents.filter((c) => !c.hidden), [contents]);
 
@@ -251,8 +248,6 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
     }
     setEnabledSections(ALL_APP_SECTIONS);
     setExternalLinks([]);
-    setAccessMode('public');
-    setAllowedRoles(['admin', 'instructor', 'user', 'student', 'visitor']);
     setExpiresAt('');
     setPublished(true);
   };
@@ -277,12 +272,6 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
       pkg.enabledSections?.length ? pkg.enabledSections : ALL_APP_SECTIONS
     );
     setExternalLinks(pkg.externalLinks || []);
-    setAccessMode((pkg.accessMode as string) === 'restricted' ? 'public' : pkg.accessMode || 'public');
-    setAllowedRoles(
-      pkg.allowedRoles?.length
-        ? pkg.allowedRoles
-        : ['admin', 'instructor', 'user', 'student', 'visitor']
-    );
     setExpiresAt(pkg.expiresAt || '');
     setPublished(pkg.published);
     setSection('create');
@@ -375,8 +364,8 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
           : existing.version
         : 1,
       published,
-      accessMode,
-      allowedRoles,
+      accessMode: 'public',
+      allowedRoles: ['admin', 'instructor', 'user', 'student', 'visitor'],
       expiresAt: expiresAt.trim() || undefined,
       accessCount: existing?.accessCount || 0,
       lastAccessedAt: existing?.lastAccessedAt,
@@ -462,12 +451,50 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
       externalLinks: pkg.externalLinks,
       version: 1,
       published: false,
-      accessMode: pkg.accessMode,
-      allowedRoles: pkg.allowedRoles,
+      accessMode: 'public',
+      allowedRoles: ['admin', 'instructor', 'user', 'student', 'visitor'],
       createdBy: userName,
     });
     await onSaveApp(dup);
     onNotify(`Cópia criada como rascunho: ${dup.appName}`, 'success');
+  };
+
+  const handleDownloadApkProject = async (pkg: ScopedAppPackage) => {
+    setApkDownloadingId(pkg.id);
+    try {
+      const linkedEq = equipmentList.find((e) => e.id === pkg.targetId);
+      const modelLabel = linkedEq?.model || pkg.shortName || pkg.slug;
+      const res = await downloadEquipmentAndroidProject(pkg.id, modelLabel, true);
+      if (res.ok) {
+        onNotify(`Pacote Android (${res.apkTarget}) baixado!`, 'success');
+      } else {
+        onNotify(res.error || 'Erro ao gerar pacote APK Android.', 'error');
+      }
+    } finally {
+      setApkDownloadingId(null);
+    }
+  };
+
+  const handleBatchGenerateEquipmentApps = async () => {
+    setBatchGenerating(true);
+    try {
+      const res = await ensureAllEquipmentAppsOnServer();
+      if (!res.ok) {
+        onNotify(res.error || 'Falha ao gerar aplicativos para os equipamentos.', 'error');
+        return;
+      }
+      onAppsReplaced?.(res.apps);
+      if (res.createdCount > 0) {
+        onNotify(
+          `${res.createdCount} novo(s) aplicativo(s) individuais gerados e publicados sem alterar os existentes!`,
+          'success'
+        );
+      } else {
+        onNotify('Todos os equipamentos cadastrados já possuem aplicativo individual ativo.', 'info');
+      }
+    } finally {
+      setBatchGenerating(false);
+    }
   };
 
   const handleCopyUrl = async (id: string, url: string) => {
@@ -724,6 +751,17 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
             >
               <Smartphone className="w-4 h-4" />
               Abrir App {ex1200App.shortName}
+            </button>
+          )}
+          {canManageApps && equipmentList.length > 0 && (
+            <button
+              type="button"
+              disabled={batchGenerating}
+              onClick={handleBatchGenerateEquipmentApps}
+              className="min-h-[44px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Sparkles className="w-4 h-4" />
+              {batchGenerating ? 'Gerando...' : 'Gerar Apps p/ Todos Equipamentos'}
             </button>
           )}
           {section !== 'create' && canManageApps && (
@@ -1253,67 +1291,21 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
                   4. Segurança, Permissões e Publicação
                 </h2>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  {[
-                    { id: 'public', label: 'Público (Visitante & QR)' },
-                    { id: 'authenticated', label: 'Autenticado (Login Google)' },
-                    { id: 'private', label: 'Privado (Perfis selecionados)' },
-                  ].map((m) => (
-                    <button
-                      key={m.id}
-                      type="button"
-                      onClick={() => setAccessMode(m.id as AppAccessMode)}
-                      className={`min-h-[44px] px-3 rounded-xl border text-xs font-bold cursor-pointer ${
-                        accessMode === m.id
-                          ? 'bg-[#101B2D] text-[#F28C28] border-[#101B2D]'
-                          : 'bg-slate-50 dark:bg-[#1B2738] border-slate-200 dark:border-[#2A394E]'
-                      }`}
-                    >
-                      {m.label}
-                    </button>
-                  ))}
+                <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/60 text-xs font-semibold text-emerald-800 dark:text-emerald-300">
+                  Acesso Livre Direto — o aplicativo abre imediatamente no navegador ou APK Android sem exigir login, senha ou conta Google. A plataforma central continua protegida para o Administrador.
                 </div>
 
-                {accessMode !== 'public' && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
-                    <div>
-                      <span className="text-xs font-bold block mb-1.5">Perfis Autorizados</span>
-                      <div className="flex flex-wrap gap-2">
-                        {(['admin', 'instructor', 'user', 'student', 'visitor'] as const).map((r) => (
-                          <label
-                            key={r}
-                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-[#1B2738] text-xs cursor-pointer"
-                          >
-                            <input
-                              type="checkbox"
-                              checked={allowedRoles.includes(r)}
-                              onChange={(e) =>
-                                setAllowedRoles((prev) =>
-                                  e.target.checked
-                                    ? [...prev, r]
-                                    : prev.filter((x) => x !== r)
-                                )
-                              }
-                              className="accent-[#F28C28]"
-                            />
-                            {r === 'user' ? 'Usuário' : r === 'admin' ? 'Administrador' : r === 'instructor' ? 'Instrutor' : r}
-                          </label>
-                        ))}
-                      </div>
-                    </div>
-                    <div>
-                      <label className="text-xs font-bold block mb-1">
-                        Data de Expiração do Link (Opcional)
-                      </label>
-                      <input
-                        type="date"
-                        value={expiresAt}
-                        onChange={(e) => setExpiresAt(e.target.value)}
-                        className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-[#2A394E] bg-slate-50 dark:bg-[#1B2738] text-xs"
-                      />
-                    </div>
-                  </div>
-                )}
+                <div>
+                  <label className="text-xs font-bold block mb-1">
+                    Data de Expiração do Link (Opcional)
+                  </label>
+                  <input
+                    type="date"
+                    value={expiresAt}
+                    onChange={(e) => setExpiresAt(e.target.value)}
+                    className="w-full max-w-xs min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-[#2A394E] bg-slate-50 dark:bg-[#1B2738] text-xs"
+                  />
+                </div>
 
                 <label className="inline-flex items-center gap-2 text-xs font-bold cursor-pointer pt-1">
                   <input
@@ -1589,6 +1581,15 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
                       >
                         <QrCode className="w-3.5 h-3.5 text-[#F28C28]" />
                         Gerar link / QR
+                      </button>
+                      <button
+                        type="button"
+                        disabled={apkDownloadingId === pkg.id}
+                        onClick={() => handleDownloadApkProject(pkg)}
+                        className="min-h-[38px] px-3 rounded-xl bg-[#101B2D] hover:bg-[#202A36] text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                      >
+                        <Download className="w-3.5 h-3.5 text-[#F28C28]" />
+                        {apkDownloadingId === pkg.id ? 'Gerando APK...' : 'Projeto APK Android'}
                       </button>
                       {canManageApps && onMutatePublication && (
                         <>
@@ -1941,32 +1942,48 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
         </div>
       )}
 
-      {/* SECTION: SETTINGS & CAPACITOR ROADMAP */}
+      {/* SECTION: SETTINGS & CAPACITOR APK */}
       {section === 'settings' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
           <div className="bg-white dark:bg-[#131E2E] rounded-2xl border border-slate-200 dark:border-[#2A394E] p-5 space-y-3">
             <h2 className="font-display font-bold text-base flex items-center gap-2">
               <ShieldCheck className="w-5 h-5 text-emerald-500" />
-              Instalação PWA Ativa (Android, iOS e Desktop)
+              Acesso Livre & Instalação PWA (Android, iOS e Desktop)
             </h2>
             <p className="text-xs text-slate-600 dark:text-[#9FB0C7] leading-relaxed">
-              O App Builder gera manifestos Web App individuais (<code className="font-mono">/api/pwa-manifest?slug=...</code>) e registra Service Worker com cache offline para os arquivos salvos localmente no dispositivo.
+              Cada aplicativo individual abre diretamente na rota <code className="font-mono">/equipment/:slug</code> sem exigir login, senha ou conta Google, preservando isolamento completo entre equipamentos.
             </p>
             <ul className="text-xs space-y-1.5 text-slate-600 dark:text-[#9FB0C7]">
-              <li>• Android Chrome / Edge: Instalação direta via prompt PWA nativo.</li>
+              <li>• Android Chrome / Edge: Instalação direta como PWA na tela inicial.</li>
               <li>• iPhone / iPad Safari: Instalação via Compartilhar → Adicionar à Tela de Início.</li>
-              <li>• Segurança: Links restritos ou protegidos por PIN são validados no servidor antes de liberar o conteúdo.</li>
+              <li>• Offline-First: Pacote local salvo em IndexedDB sem apagar modelos 3D nem arquivos ao sincronizar online.</li>
             </ul>
           </div>
 
           <div className="bg-white dark:bg-[#131E2E] rounded-2xl border border-slate-200 dark:border-[#2A394E] p-5 space-y-3">
             <h2 className="font-display font-bold text-base flex items-center gap-2">
               <FileCode2 className="w-5 h-5 text-[#F28C28]" />
-              Empacotamento Nativo Futuro (Capacitor · Google Play / App Store)
+              Exportação Android APK Individual (Projeto Gradle + GitHub Actions)
             </h2>
             <p className="text-xs text-slate-600 dark:text-[#9FB0C7] leading-relaxed">
-              A arquitetura foi estruturada para compatibilidade futura com <strong>Capacitor</strong> para gerar binários Android (.apk/.aab) e iOS (.ipa). A compilação nativa de loja ocorre externamente via Android Studio / Xcode após o build web (<code className="font-mono">npm run build</code>).
+              Baixe o pacote completo de projeto Android (<code className="font-mono">Lion_&lt;MODELO&gt;_Android_APK_Project.zip</code>) pré-configurado com <code className="font-mono">applicationId</code> exclusivo, <code className="font-mono">offline-bundle.json</code> embutido e workflow GitHub Actions para compilar <code className="font-mono">Lion_&lt;MODELO&gt;.apk</code>.
             </p>
+            {savedApps.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {savedApps.slice(0, 6).map((pkg) => (
+                  <button
+                    key={pkg.id}
+                    type="button"
+                    disabled={apkDownloadingId === pkg.id}
+                    onClick={() => handleDownloadApkProject(pkg)}
+                    className="min-h-[40px] px-3 rounded-xl bg-[#F28C28] hover:bg-[#e07d1d] text-[#101B2D] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    {apkDownloadingId === pkg.id ? 'Gerando...' : `APK ${pkg.shortName}`}
+                  </button>
+                ))}
+              </div>
+            )}
             <button
               type="button"
               onClick={handleDownloadCapacitorConfig}

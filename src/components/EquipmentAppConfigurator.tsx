@@ -5,6 +5,7 @@ import {
   Check,
   CheckSquare,
   Copy,
+  Download,
   ExternalLink,
   Eye,
   Globe,
@@ -18,7 +19,6 @@ import {
 } from 'lucide-react';
 import {
   ALL_EQUIPMENT_PUBLICATION_FIELDS,
-  AppAccessMode,
   AppExternalLinkItem,
   EquipmentModel,
   EquipmentPublicationFieldKey,
@@ -34,6 +34,7 @@ import {
   buildEmptyPublicationSections,
   createScopedAppPackage,
   deriveAppModuleSectionsFromPublication,
+  downloadEquipmentAndroidProject,
   generatePublicationCode,
   normalizePublicationSectionsClient,
   normalizeSectionOrderClient,
@@ -133,8 +134,8 @@ export const EquipmentAppConfigurator: React.FC<EquipmentAppConfiguratorProps> =
     existingApp?.accentColor || accentColor || '#F28C28'
   );
   const [customTheme, setCustomTheme] = useState(existingApp?.themeColor || '#101B2D');
-  const [accessMode, setAccessMode] = useState<AppAccessMode>(existingApp?.accessMode || 'public');
   const [expiresAt, setExpiresAt] = useState(existingApp?.expiresAt || '');
+  const [downloadingApk, setDownloadingApk] = useState(false);
 
   const [pubSections, setPubSections] = useState<EquipmentPublicationSections>(() =>
     existingApp
@@ -509,7 +510,7 @@ export const EquipmentAppConfigurator: React.FC<EquipmentAppConfiguratorProps> =
       publicationStatus: forPublish
         ? 'published'
         : existingApp?.publicationStatus || 'draft',
-      accessMode,
+      accessMode: 'public',
       allowedRoles: ['admin', 'instructor', 'user', 'student', 'visitor'],
       expiresAt: expiresAt.trim() || undefined,
       accessCount: existingApp?.accessCount || 0,
@@ -1135,16 +1136,10 @@ export const EquipmentAppConfigurator: React.FC<EquipmentAppConfiguratorProps> =
 
             {/* Access Policy */}
             <div className="space-y-2">
-              <label className="text-xs font-bold block">Acesso do Link</label>
-              <select
-                value={accessMode}
-                onChange={(e) => setAccessMode(e.target.value as AppAccessMode)}
-                className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-[#2A394E] bg-slate-50 dark:bg-[#1B2738] text-xs font-semibold"
-              >
-                <option value="public">Público Direto (Sem login, e-mail ou senha)</option>
-                <option value="authenticated">Somente Usuários Autenticados</option>
-                <option value="private">Privado (Lista de usuários autorizados)</option>
-              </select>
+              <span className="text-xs font-bold block">Acesso do Link</span>
+              <div className="p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/60 text-xs font-semibold text-emerald-800 dark:text-emerald-300">
+                Acesso Livre Direto (Sem login, e-mail ou senha)
+              </div>
 
               <label className="text-[11px] font-semibold block text-slate-500 pt-1">
                 Expiração Opcional
@@ -1244,17 +1239,42 @@ export const EquipmentAppConfigurator: React.FC<EquipmentAppConfiguratorProps> =
             <p className="text-xs text-slate-500 dark:text-[#9FB0C7]">
               Seções marcadas: <strong className="tabular-nums text-[#101B2D] dark:text-[#E9EDF2]">{selectedCount}</strong> · Conteúdos selecionados: <strong className="tabular-nums text-[#101B2D] dark:text-[#E9EDF2]">{selectedContentIds.length}</strong> · Modelos 3D: <strong className="tabular-nums text-[#101B2D] dark:text-[#E9EDF2]">{pubSections.model3d ? selected3DAssetIds.length : 0}</strong>
             </p>
-            {existingApp && isAlreadyPublished && (
-              <a
-                href={existingApp.shareUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="min-h-[38px] px-3 rounded-lg bg-slate-100 dark:bg-[#1B2738] text-xs font-semibold inline-flex items-center gap-1.5 text-[#101B2D] dark:text-[#E9EDF2]"
-              >
-                <ExternalLink className="w-3.5 h-3.5 text-[#F28C28]" />
-                Abrir Link Publicado
-              </a>
-            )}
+            <div className="flex flex-wrap gap-2 pt-1">
+              {existingApp && isAlreadyPublished && (
+                <a
+                  href={existingApp.shareUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="min-h-[38px] px-3 rounded-lg bg-slate-100 dark:bg-[#1B2738] text-xs font-semibold inline-flex items-center gap-1.5 text-[#101B2D] dark:text-[#E9EDF2]"
+                >
+                  <ExternalLink className="w-3.5 h-3.5 text-[#F28C28]" />
+                  Abrir Link Publicado
+                </a>
+              )}
+              {existingApp && equipment && (
+                <button
+                  type="button"
+                  disabled={downloadingApk}
+                  onClick={async () => {
+                    setDownloadingApk(true);
+                    try {
+                      const res = await downloadEquipmentAndroidProject(existingApp.id, equipment.model, true);
+                      if (res.ok) {
+                        onNotify(`Projeto APK (${res.apkTarget}) baixado!`, 'success');
+                      } else {
+                        onNotify(res.error || 'Erro ao gerar pacote APK Android.', 'error');
+                      }
+                    } finally {
+                      setDownloadingApk(false);
+                    }
+                  }}
+                  className="min-h-[38px] px-3 rounded-lg bg-[#101B2D] hover:bg-[#202A36] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5 text-[#F28C28]" />
+                  {downloadingApk ? 'Gerando APK...' : `Projeto APK (${equipment.model})`}
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </div>

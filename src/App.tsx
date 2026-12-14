@@ -104,7 +104,6 @@ import {
 import {
   firebaseAuth,
   getRedirectAuthResultForPlatform,
-  signInWithGoogleForPlatform,
   signOutFirebaseClient,
   syncScopedAppPublicationToFirestore,
   testFirestoreConnection,
@@ -217,15 +216,14 @@ export default function App() {
     getRouteSlugFromLocation()
   );
   const [isolatedState, setIsolatedState] = useState<{
-    status: 'loading' | 'ready' | 'auth_required' | 'blocked';
+    status: 'loading' | 'ready' | 'blocked';
     bundle?: IsolatedAppBundle;
+    fromOfflineCache?: boolean;
     code?: IsolatedAppBundleResponse['code'];
     appName?: string;
     publicationCode?: string;
     error?: string;
   }>({ status: 'loading' });
-  const [isolatedAuthError, setIsolatedAuthError] = useState<string | null>(null);
-  const [isolatedAuthLoading, setIsolatedAuthLoading] = useState(false);
   const [sessionHydrated, setSessionHydrated] = useState(false);
 
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
@@ -467,57 +465,61 @@ export default function App() {
     }
   }, []);
 
-  const loadIsolatedBundle = useCallback(async (slugToLoad: string) => {
-    if (!slugToLoad) return;
-    setIsolatedState((prev) => ({
-      status: 'loading',
-      appName: prev.appName,
-      publicationCode: prev.publicationCode,
-    }));
-    const params =
-      typeof window !== 'undefined'
-        ? new URLSearchParams(window.location.search)
-        : new URLSearchParams();
-    const res = await fetchIsolatedAppBundle(slugToLoad, {
-      tamperParams: {
-        equipmentId: params.get('equipmentId') || undefined,
-        equipment: params.get('equipment') || undefined,
-        targetId: params.get('targetId') || undefined,
-        categoryId: params.get('categoryId') || undefined,
-        contentId: params.get('contentId') || undefined,
-      },
-    });
-    if (res.ok && res.bundle) {
-      setIsolatedState({ status: 'ready', bundle: res.bundle });
-      applyScopedManifestToDocument({
-        slug: res.bundle.app.slug,
-        scopeType: res.bundle.app.scopeType,
-        targetId: res.bundle.app.targetId,
-        appName: res.bundle.app.appName,
-        shortName: res.bundle.app.shortName,
-        description: res.bundle.app.description,
-        themeColor: res.bundle.app.themeColor,
-        selectedContentIds: res.bundle.app.selectedContentIds,
-        selectedEquipmentData: res.bundle.app.selectedEquipmentData,
+  const loadIsolatedBundle = useCallback(
+    async (slugToLoad: string, options: { silent?: boolean } = {}): Promise<boolean> => {
+      if (!slugToLoad) return false;
+      if (!options.silent) {
+        setIsolatedState((prev) => ({
+          status: 'loading',
+          appName: prev.appName,
+          publicationCode: prev.publicationCode,
+        }));
+      }
+      const params =
+        typeof window !== 'undefined'
+          ? new URLSearchParams(window.location.search)
+          : new URLSearchParams();
+      const res = await fetchIsolatedAppBundle(slugToLoad, {
+        tamperParams: {
+          equipmentId: params.get('equipmentId') || undefined,
+          equipment: params.get('equipment') || undefined,
+          targetId: params.get('targetId') || undefined,
+          categoryId: params.get('categoryId') || undefined,
+          contentId: params.get('contentId') || undefined,
+        },
       });
-    } else if (res.code === 'AUTH_REQUIRED') {
-      setIsolatedState({
-        status: 'auth_required',
-        code: res.code,
-        appName: res.appName,
-        publicationCode: res.publicationCode,
-        error: res.error,
-      });
-    } else {
-      setIsolatedState({
-        status: 'blocked',
-        code: res.code,
-        appName: res.appName,
-        publicationCode: res.publicationCode,
-        error: res.error || 'Acesso bloqueado a este aplicativo.',
-      });
-    }
-  }, []);
+      if (res.ok && res.bundle) {
+        setIsolatedState({
+          status: 'ready',
+          bundle: res.bundle,
+          fromOfflineCache: Boolean(res.fromOfflineCache),
+        });
+        applyScopedManifestToDocument({
+          slug: res.bundle.app.slug,
+          scopeType: res.bundle.app.scopeType,
+          targetId: res.bundle.app.targetId,
+          appName: res.bundle.app.appName,
+          shortName: res.bundle.app.shortName,
+          description: res.bundle.app.description,
+          themeColor: res.bundle.app.themeColor,
+          selectedContentIds: res.bundle.app.selectedContentIds,
+          selectedEquipmentData: res.bundle.app.selectedEquipmentData,
+        });
+        return true;
+      }
+      if (!options.silent) {
+        setIsolatedState({
+          status: 'blocked',
+          code: res.code,
+          appName: res.appName,
+          publicationCode: res.publicationCode,
+          error: res.error || 'Aplicativo indisponível no momento.',
+        });
+      }
+      return false;
+    },
+    []
+  );
 
   // Track browser history changes for isolated /apps/:slug navigation
   useEffect(() => {
@@ -2053,88 +2055,11 @@ export default function App() {
               <LionLogo compact appName={appConfig.appName} accentColor={appConfig.accentColor} />
             </div>
             <p className="text-xs font-mono uppercase tracking-wider text-[#F28C28]">
-              Carregando Ambiente Isolado
+              Carregando Aplicativo do Equipamento
             </p>
             <p className="text-xs text-slate-300">
-              Validando credenciais e pacote exclusivo do equipamento...
+              Preparando modelo 3D, manuais e conteúdo técnico exclusivo...
             </p>
-          </div>
-        </div>
-      );
-    }
-
-    if (isolatedState.status === 'auth_required') {
-      return (
-        <div className="min-h-screen bg-[#0B1320] text-[#E9EDF2] flex items-center justify-center p-4">
-          <div className="w-full max-w-md rounded-2xl bg-[#131E2E] border border-[#2A394E] shadow-2xl overflow-hidden">
-            <div className="bg-[#101B2D] border-b border-[#202A36] px-6 py-4 flex items-center justify-between gap-2">
-              <LionLogo
-                compact
-                appName={isolatedState.appName || 'Aplicativo Exclusivo'}
-                accentColor={appConfig.accentColor}
-              />
-              {isolatedState.publicationCode && (
-                <span className="text-[10px] font-mono text-[#F28C28]">
-                  {isolatedState.publicationCode}
-                </span>
-              )}
-            </div>
-            <div className="p-6 space-y-4">
-              <div className="space-y-1">
-                <span className="text-[10px] font-mono uppercase tracking-wider text-[#F28C28]">
-                  APLICATIVO ISOLADO DO EQUIPAMENTO
-                </span>
-                <h1 className="font-display text-lg font-bold text-white">
-                  {isolatedState.appName || 'Acesso Autorizado Necessário'}
-                </h1>
-                <p className="text-xs text-slate-300 leading-relaxed">
-                  {isolatedState.error ||
-                    'Este aplicativo requer identificação sem senha via conta Google autorizada para aluno/visitante.'}
-                </p>
-              </div>
-
-              {isolatedAuthError && (
-                <p className="text-xs text-red-400 flex items-center gap-1.5">
-                  <AlertTriangle className="w-4 h-4 shrink-0" />
-                  {isolatedAuthError}
-                </p>
-              )}
-
-              <button
-                type="button"
-                disabled={isolatedAuthLoading}
-                onClick={async () => {
-                  setIsolatedAuthError(null);
-                  setIsolatedAuthLoading(true);
-                  try {
-                    const { idToken } = await signInWithGoogleForPlatform();
-                    const { session: next } = await authenticateWithFirebaseIdToken(idToken);
-                    setSession(next);
-                    await loadIsolatedBundle(directIsolatedSlug);
-                  } catch (err) {
-                    await signOutFirebaseClient();
-                    setIsolatedAuthError(
-                      err instanceof Error ? err.message : 'Falha na autenticação Google.'
-                    );
-                  } finally {
-                    setIsolatedAuthLoading(false);
-                  }
-                }}
-                className="w-full min-h-[46px] rounded-xl bg-[#F28C28] hover:bg-[#e07d1d] text-[#101B2D] text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
-              >
-                {isolatedAuthLoading ? 'Validando conta Google...' : 'Entrar com Google (Sem Senha)'}
-              </button>
-
-              {!canAccessCentralPlatform(session.role) && (
-                <button
-                  type="button"
-                  onClick={handleReturnToVisitorPortal}
-                  className="w-full min-h-[40px] rounded-xl border border-[#2A394E] text-xs font-semibold text-slate-300 hover:text-white cursor-pointer"
-                >
-                  Voltar aos Apps Publicados
-                </button>
-              )}
-            </div>
           </div>
         </div>
       );
@@ -2212,6 +2137,7 @@ export default function App() {
           }
           backButtonLabel="Painel Central"
           onUpdateEquipment={async () => {}}
+          onRefreshOfflineBundle={() => loadIsolatedBundle(directIsolatedSlug, { silent: true })}
           onOpenDetail={setDetailContent}
           onNotify={notify}
         />
@@ -3724,6 +3650,7 @@ export default function App() {
             accentColor={appConfig.accentColor}
             canManageApps={perms.canGenerateScopedApp}
             onSaveApp={handleSaveScopedApp}
+            onAppsReplaced={setScopedApps}
             onMutatePublication={handleMutateAppPublication}
             onEditEquipment={(eq) => {
               setEditingEquipment(eq);

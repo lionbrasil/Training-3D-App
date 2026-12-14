@@ -231,6 +231,35 @@ export function validateUploadedFile(
   return { ok: true };
 }
 
+export function validateLocal3DFile(
+  file: { name: string; size: number },
+  maxBytes = 100 * 1024 * 1024
+): { ok: boolean; error?: string; format?: 'glb' | 'gltf' | 'stl' | 'obj' } {
+  if (!file || !file.name) {
+    return { ok: false, error: 'Nenhum arquivo selecionado.' };
+  }
+  if (file.size <= 0) {
+    return { ok: false, error: 'O arquivo selecionado está vazio (0 bytes).' };
+  }
+  if (file.size > maxBytes) {
+    const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
+    const maxMb = Math.round(maxBytes / (1024 * 1024));
+    return {
+      ok: false,
+      error: `Arquivo (${sizeMb} MB) excede o limite local de ${maxMb} MB.`,
+    };
+  }
+  const lower = file.name.trim().toLowerCase();
+  if (lower.endsWith('.glb')) return { ok: true, format: 'glb' };
+  if (lower.endsWith('.gltf')) return { ok: true, format: 'gltf' };
+  if (lower.endsWith('.stl')) return { ok: true, format: 'stl' };
+  if (lower.endsWith('.obj')) return { ok: true, format: 'obj' };
+  return {
+    ok: false,
+    error: 'Formato 3D inválido. Utilize arquivos .GLB ou .GLTF (ou .STL / .OBJ).',
+  };
+}
+
 const DANGEROUS_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 export function stripDangerousJsonKeys<T>(input: T, depth = 0): T {

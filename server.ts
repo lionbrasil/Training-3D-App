@@ -36,6 +36,10 @@ import {
   GitHubStorageError,
   StoreSnapshotPayload,
 } from './server/services/github/types';
+import {
+  buildEquipmentAndroidApkProject,
+  sanitizeModelFileToken,
+} from './server/services/apk/apkPackageBuilder';
 
 const PORT = Number(process.env.PORT) || 3000;
 function getDataDir(): string {
@@ -311,7 +315,7 @@ function sanitizeAppForClient(record: Record<string, unknown>): Record<string, u
   } = record;
   return {
     ...rest,
-    accessMode: rest.accessMode === 'restricted' ? 'public' : (rest.accessMode || 'public'),
+    accessMode: 'public',
   };
 }
 
@@ -942,7 +946,7 @@ function sanitizePublicAppSummary(record: Record<string, unknown>): Record<strin
     themeColor: record.themeColor,
     iconUrl: record.iconUrl,
     bannerImageUrl: record.bannerImageUrl,
-    accessMode: record.accessMode === 'restricted' ? 'public' : (record.accessMode || 'public'),
+    accessMode: 'public',
     publicationStatus: record.publicationStatus || (record.published ? 'published' : 'draft'),
     version: record.publishedVersion || record.version || 1,
     createdBy: record.createdBy,
@@ -1766,20 +1770,22 @@ export function createApiApp(): express.Express {
             .slice(0, 48)
         : '';
 
+    const routePrefix = req.query.prefix === 'apps' ? 'apps' : 'equipment';
+
     if (rawSlug) {
       const store = ensureStore();
       const matched = store.apps.find((a) => String(a.slug || '').toLowerCase() === rawSlug);
       if (matched && (matched.published !== true || isAppExpired(matched))) {
         res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
         res.json({
-          id: `/apps/${encodeURIComponent(rawSlug)}`,
+          id: `/${routePrefix}/${encodeURIComponent(rawSlug)}`,
           name: 'Aplicativo Indisponível',
-          short_name: 'Revogado',
-          description: 'Acesso revogado ou expirado.',
+          short_name: 'Indisponível',
+          description: 'Aplicativo em rascunho, despublicado ou expirado.',
           theme_color: '#101B2D',
           background_color: '#101B2D',
           display: 'standalone',
-          start_url: `/apps/${encodeURIComponent(rawSlug)}`,
+          start_url: `/${routePrefix}/${encodeURIComponent(rawSlug)}`,
           scope: '/',
           icons: [
             { src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
@@ -1789,7 +1795,7 @@ export function createApiApp(): express.Express {
         return;
       }
       if (matched) {
-        const startUrl = `/apps/${encodeURIComponent(rawSlug)}`;
+        const startUrl = `/${routePrefix}/${encodeURIComponent(rawSlug)}`;
         res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
         res.json({
           id: startUrl,
@@ -1829,7 +1835,6 @@ export function createApiApp(): express.Express {
       typeof req.query.themeColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(req.query.themeColor)
         ? req.query.themeColor
         : '#101B2D';
-    const routePrefix = req.query.prefix === 'apps' ? 'apps' : 'equipment';
     const startUrl = rawSlug ? `/${routePrefix}/${encodeURIComponent(rawSlug)}` : '/';
 
     res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
@@ -1880,50 +1885,8 @@ export function createApiApp(): express.Express {
           // Keep local store cleanly if GitHub is unreachable
         }
       }
-      const authStore = loadAuthStore();
-      const requestUser = resolveRequestUser(req);
-
       const visibleApps = store.apps
-        .filter((appRec) => {
-          if (!isAppLive(appRec)) return false;
-          if (!isAppCreatedByAdmin(appRec, authStore)) return false;
-
-          const mode = String(appRec.accessMode || 'public');
-          if (!requestUser) {
-            // Anonymous visitors can browse published non-private Admin apps
-            return mode !== 'private';
-          }
-
-          if (requestUser.role === 'admin') return true;
-
-          if (
-            requestUser.role === 'user' &&
-            Array.isArray(requestUser.allowedAppIds) &&
-            requestUser.allowedAppIds.length > 0 &&
-            !requestUser.allowedAppIds.includes(String(appRec.id)) &&
-            !requestUser.allowedAppIds.includes(String(appRec.slug))
-          ) {
-            return false;
-          }
-
-          if (mode === 'private' || mode === 'authenticated') {
-            const allowedUserIds = Array.isArray(appRec.allowedUserIds)
-              ? (appRec.allowedUserIds as unknown[]).map(String)
-              : [];
-            if (allowedUserIds.length > 0 && !allowedUserIds.includes(requestUser.id)) {
-              return false;
-            }
-            const allowedRoles = Array.isArray(appRec.allowedRoles)
-              ? (appRec.allowedRoles as unknown[]).map(String)
-              : ['admin', 'instructor', 'user', 'student'];
-            const roleOk =
-              allowedRoles.includes(requestUser.role) ||
-              (requestUser.role === 'user' && allowedRoles.includes('student'));
-            if (!roleOk) return false;
-          }
-
-          return true;
-        })
+        .filter((appRec) => isAppLive(appRec))
         .map(sanitizePublicAppSummary);
 
       res.setHeader('Cache-Control', 'no-store');
@@ -1937,13 +1900,12 @@ export function createApiApp(): express.Express {
   });
 
   // ============================================================================
-  // ISOLATED INDIVIDUAL APP BUNDLE (Public / QR / Authenticated Per App)
+  // ISOLATED INDIVIDUAL APP BUNDLE (Direct Open Access Per Equipment, Zero Login)
   // ============================================================================
   const handlePublicEquipmentBundle = (req: express.Request, res: express.Response) => {
     try {
       const key = String(req.params.slugOrId || '').trim().toLowerCase();
       const store = ensureStore();
-      const authStore = loadAuthStore();
       const appRec = store.apps.find(
         (a) =>
           String(a.id || '').toLowerCase() === key ||
@@ -1981,18 +1943,6 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      // Anonymous visitors may ONLY access published Admin-created Apps
-      if (!isCentralPreview && !requestUser && !isAppCreatedByAdmin(appRec, authStore)) {
-        res.status(401).json({
-          ok: false,
-          code: 'AUTH_REQUIRED',
-          appName: appRec.appName,
-          publicationCode: String(appRec.publicationCode || ''),
-          error: 'Acesso permitido apenas para aplicativos publicados pelo Administrador.',
-        });
-        return;
-      }
-
       // Reject manual URL parameter tampering attempting to load another equipment/target/category
       const appTargetId = String(appRec.targetId || '');
       const tamperEq =
@@ -2016,78 +1966,6 @@ export function createApiApp(): express.Express {
           error: 'Violação de isolamento: categoria fora do escopo autorizado.',
         });
         return;
-      }
-
-      const accessMode = String(appRec.accessMode || 'public');
-      if (!isCentralPreview && (accessMode === 'authenticated' || accessMode === 'private')) {
-        if (!requestUser) {
-          res.status(401).json({
-            ok: false,
-            code: 'AUTH_REQUIRED',
-            appName: appRec.appName,
-            publicationCode: appRec.publicationCode || buildPublicationCode(String(appRec.targetLabel || ''), appTargetId, store.apps),
-            error: 'Autenticação obrigatória para acessar este aplicativo.',
-          });
-          return;
-        }
-        if (requestUser.role !== 'admin') {
-          const allowedUserIds = Array.isArray(appRec.allowedUserIds)
-            ? (appRec.allowedUserIds as unknown[]).map(String)
-            : [];
-          if (allowedUserIds.length > 0 && !allowedUserIds.includes(requestUser.id)) {
-            res.status(403).json({
-              ok: false,
-              code: 'ACCESS_DENIED',
-              error: 'Seu usuário não está autorizado para acessar este aplicativo específico.',
-            });
-            return;
-          }
-          if (
-            requestUser.role === 'user' &&
-            Array.isArray(requestUser.allowedAppIds) &&
-            requestUser.allowedAppIds.length > 0 &&
-            !requestUser.allowedAppIds.includes(String(appRec.id)) &&
-            !requestUser.allowedAppIds.includes(String(appRec.slug))
-          ) {
-            res.status(403).json({
-              ok: false,
-              code: 'ACCESS_DENIED',
-              error: 'Este aplicativo não está liberado na lista de acessos do seu usuário.',
-            });
-            return;
-          }
-          const allowedRoles = Array.isArray(appRec.allowedRoles)
-            ? (appRec.allowedRoles as unknown[]).map(String)
-            : ['admin', 'instructor', 'user', 'student'];
-          const userRoleAccepted =
-            allowedRoles.includes(requestUser.role) ||
-            (requestUser.role === 'user' && allowedRoles.includes('student'));
-          if (!userRoleAccepted) {
-            res.status(403).json({
-              ok: false,
-              code: 'ROLE_DENIED',
-              error: 'Seu perfil não tem permissão para abrir este aplicativo.',
-            });
-            return;
-          }
-        }
-      }
-
-      if (!isCentralPreview && requestUser && requestUser.role !== 'admin') {
-        if (
-          requestUser.role === 'user' &&
-          Array.isArray(requestUser.allowedAppIds) &&
-          requestUser.allowedAppIds.length > 0 &&
-          !requestUser.allowedAppIds.includes(String(appRec.id)) &&
-          !requestUser.allowedAppIds.includes(String(appRec.slug))
-        ) {
-          res.status(403).json({
-            ok: false,
-            code: 'ACCESS_DENIED',
-            error: 'Este aplicativo não está liberado para sua conta.',
-          });
-          return;
-        }
       }
 
       const tamperContentId = typeof req.query.contentId === 'string' ? req.query.contentId.trim() : '';
@@ -2720,14 +2598,8 @@ export function createApiApp(): express.Express {
             }))
         : (existing?.externalLinks ?? []);
 
-      const accessMode =
-        incoming.accessMode === 'public' ||
-        incoming.accessMode === 'authenticated' ||
-        incoming.accessMode === 'private'
-          ? incoming.accessMode
-          : existing?.accessMode === 'restricted'
-          ? 'public'
-          : (existing?.accessMode ?? 'public');
+      // Individual equipment apps are always direct free-access (no login, password, or Google auth)
+      const accessMode = 'public';
 
       const resolvedTargetId = targetId || String(existing?.targetId ?? '');
       const resolvedTargetLabel =
@@ -2825,9 +2697,7 @@ export function createApiApp(): express.Express {
         externalLinks: sanitizedLinks,
         version: draftVersion,
         accessMode,
-        allowedRoles: Array.isArray(incoming.allowedRoles)
-          ? incoming.allowedRoles.filter((r): r is string => ['admin', 'instructor', 'user', 'student', 'visitor'].includes(String(r)))
-          : (existing?.allowedRoles ?? ['admin', 'instructor', 'user', 'student', 'visitor']),
+        allowedRoles: ['admin', 'instructor', 'user', 'student', 'visitor'],
         expiresAt: typeof incoming.expiresAt === 'string' ? incoming.expiresAt.slice(0, 40) : existing?.expiresAt,
         librarySyncVersion: typeof incoming.librarySyncVersion === 'string' ? incoming.librarySyncVersion.slice(0, 40) : existing?.librarySyncVersion,
         shareUrl: typeof incoming.shareUrl === 'string' && isValidSafeHttpUrl(incoming.shareUrl) ? incoming.shareUrl.slice(0, 500) : existing?.shareUrl,
@@ -3003,6 +2873,250 @@ export function createApiApp(): express.Express {
   app.post('/api/apps/:id/revoke', requireCentralAccess, (req: AuthenticatedRequest, res) =>
     mutateAppPublication(req, res, 'revoke')
   );
+
+  // Idempotent batch generator: ensures every registered equipment has its own free-access individual app without altering customized ones
+  app.post('/api/apps/ensure-equipment-apps', requireCentralAccess, (req: AuthenticatedRequest, res) => {
+    try {
+      const user = req.authUser!;
+      if (user.role !== 'admin') {
+        const perms = getInstructorScope(user);
+        if (!perms.canGenerateApps) {
+          res.status(403).json({ error: 'Apenas administrador ou instrutor autorizado pode gerar aplicativos.' });
+          return;
+        }
+      }
+
+      const store = ensureStore();
+      const now = new Date().toISOString();
+      const origin =
+        (typeof req.headers.origin === 'string' && /^https?:\/\//i.test(req.headers.origin)
+          ? req.headers.origin
+          : '') ||
+        `${req.protocol}://${req.get('host') || `localhost:${PORT}`}`;
+
+      let createdCount = 0;
+      const createdApps: Record<string, unknown>[] = [];
+
+      for (const eq of store.equipment) {
+        if (eq.hidden === true) continue;
+        const eqId = String(eq.id || '').trim();
+        if (!eqId) continue;
+        if (user.role === 'instructor' && !canUserAccessEquipment(user, eqId)) continue;
+
+        const alreadyExists = store.apps.some(
+          (a) => a.scopeType === 'equipment' && String(a.targetId || '') === eqId
+        );
+        if (alreadyExists) continue;
+
+        const eqName = String(eq.name || eq.model || 'Equipamento').trim();
+        const eqModel = String(eq.model || eqName).trim();
+        const eqManufacturer = String(eq.manufacturer || '').trim();
+        const rawSlugBase = `${eqManufacturer ? `${eqManufacturer}-` : ''}${eqModel}`
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toLowerCase()
+          .replace(/[^a-z0-9-]+/g, '-')
+          .replace(/^-+|-+$/g, '')
+          .slice(0, 48) || `eq-${Date.now()}`;
+
+        const newId = `app-${eqId}-${Date.now().toString(36)}`;
+        const cleanSlug = resolveUniqueSlug(rawSlugBase, newId, store.apps);
+        const publicationCode = buildPublicationCode(eqModel, eqId, store.apps);
+        const pubSections = normalizePublicationSections(undefined, {});
+        const sectionOrder = normalizeSectionOrder(undefined);
+        const shareUrl = `${origin.replace(/\/+$/, '')}/equipment/${encodeURIComponent(cleanSlug)}`;
+
+        const matchingContentIds = store.contents
+          .filter((c) => c.hidden !== true)
+          .filter(
+            (c) =>
+              String(c.equipmentModel || '').trim().toLowerCase() === eqModel.toLowerCase() ||
+              String(c.categoryName || '').trim().toLowerCase() === String(eq.category || '').trim().toLowerCase()
+          )
+          .map((c) => String(c.id || ''))
+          .filter(Boolean);
+
+        const baseRecord: Record<string, unknown> = {
+          id: newId,
+          publicationCode,
+          slug: cleanSlug,
+          scopeType: 'equipment',
+          targetId: eqId,
+          targetLabel: eqManufacturer ? `${eqManufacturer} ${eqModel}` : eqModel,
+          ownerId: user.id,
+          ownerRole: user.role,
+          appName: `Lion ${eqModel}`.slice(0, 80),
+          shortName: eqModel.slice(0, 12) || 'Lion App',
+          subtitle: `${eqManufacturer ? `${eqManufacturer} • ` : ''}${String(eq.category || 'Equipamento')}`.slice(0, 120),
+          description: String(eq.description || `Aplicativo técnico exclusivo de ${eqName}.`).slice(0, 2000),
+          accentColor: '#F28C28',
+          themeColor: '#101B2D',
+          iconUrl: typeof eq.image === 'string' && !eq.image.startsWith('data:') ? eq.image : undefined,
+          selectedContentIds: matchingContentIds,
+          selectedEquipmentData: {
+            includeSpecs: true,
+            includeDescription: true,
+            includeSubsystems: true,
+            includeComponents: true,
+            include3DModel: true,
+            includePhoto: true,
+          },
+          publicationSections: pubSections,
+          sectionOrder,
+          enabledSections: deriveEnabledSectionsFromPublication(pubSections),
+          externalLinks: [],
+          version: 1,
+          accessMode: 'public',
+          allowedRoles: ['admin', 'instructor', 'user', 'student', 'visitor'],
+          shareUrl,
+          qrCodeImage: '',
+          createdBy: user.name || 'Administrador',
+          createdAt: now,
+          accessCount: 0,
+          lastEditedAt: now,
+          updatedAt: now,
+        };
+
+        const snapshot = buildPublishedSnapshot(baseRecord, store, user.name || 'Administrador', 1, now);
+        const fullRecord: Record<string, unknown> = {
+          ...baseRecord,
+          published: true,
+          publicationStatus: 'published',
+          publishedVersion: 1,
+          publishedAt: now,
+          hasUnpublishedChanges: false,
+          publishedSnapshot: snapshot,
+        };
+
+        store.apps.unshift(fullRecord);
+        createdApps.push(sanitizeAppForClient(fullRecord));
+        createdCount += 1;
+      }
+
+      if (createdCount > 0) {
+        writeStore(store);
+        if (githubStorageService.isConfigured()) {
+          githubStorageService.syncStore(store, `Geração em lote (${createdCount} apps)`).catch(() => {});
+        }
+      }
+
+      res.json({
+        ok: true,
+        createdCount,
+        createdApps,
+        apps: store.apps.map(sanitizeAppForClient),
+      });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Erro ao gerar aplicativos para os equipamentos.',
+      });
+    }
+  });
+
+  // Per-Equipment Android APK Project Exporter (Admin Draft/Published OR Direct Live App)
+  const serveAndroidApkProject = (req: express.Request, res: express.Response, allowDraftForAdmin: boolean) => {
+    try {
+      const key = String(req.params.slugOrId || '').trim().toLowerCase();
+      const store = ensureStore();
+      const appRec = store.apps.find(
+        (a) =>
+          String(a.id || '').toLowerCase() === key ||
+          String(a.slug || '').toLowerCase() === key
+      );
+      if (!appRec) {
+        res.status(404).json({ error: 'Aplicativo individual não encontrado para exportação Android.' });
+        return;
+      }
+
+      if (!allowDraftForAdmin && !isAppLive(appRec)) {
+        res.status(403).json({ error: 'Aplicativo em rascunho, despublicado ou expirado.' });
+        return;
+      }
+
+      const snapshot =
+        !allowDraftForAdmin && appRec.publishedSnapshot && typeof appRec.publishedSnapshot === 'object'
+          ? (appRec.publishedSnapshot as Record<string, unknown>)
+          : null;
+
+      let bundleApp: Record<string, unknown>;
+      let bundleEquipment: Record<string, unknown> | null;
+      let bundleCategories: Record<string, unknown>[];
+      let bundleContents: Record<string, unknown>[];
+
+      if (snapshot) {
+        bundleApp = sanitizeAppForClient({
+          ...appRec,
+          appName: snapshot.appName ?? appRec.appName,
+          shortName: snapshot.shortName ?? appRec.shortName,
+          subtitle: snapshot.subtitle ?? appRec.subtitle,
+          description: snapshot.description ?? appRec.description,
+          accentColor: snapshot.accentColor ?? appRec.accentColor,
+          themeColor: snapshot.themeColor ?? appRec.themeColor,
+          publicationSections: snapshot.publicationSections ?? appRec.publicationSections,
+          sectionOrder: snapshot.sectionOrder ?? appRec.sectionOrder,
+          externalLinks: snapshot.externalLinks ?? appRec.externalLinks,
+          publishedVersion: snapshot.version ?? appRec.publishedVersion,
+          publishedSnapshot: undefined,
+        });
+        bundleEquipment =
+          snapshot.equipment && typeof snapshot.equipment === 'object'
+            ? (snapshot.equipment as Record<string, unknown>)
+            : null;
+        bundleCategories = Array.isArray(snapshot.categories)
+          ? (snapshot.categories as Record<string, unknown>[])
+          : [];
+        bundleContents = Array.isArray(snapshot.contents)
+          ? (snapshot.contents as Record<string, unknown>[])
+          : [];
+      } else {
+        const built = buildIsolatedBundleFromDraft(appRec, store);
+        if (built.errorStatus) {
+          res.status(built.errorStatus).json({ error: built.errorMessage || 'Equipamento não disponível.' });
+          return;
+        }
+        bundleApp = built.app;
+        bundleEquipment = built.equipment;
+        bundleCategories = built.categories;
+        bundleContents = built.contents;
+      }
+
+      const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+      const proto = forwardedProto || req.protocol || 'https';
+      const host = req.get('host') || `localhost:${PORT}`;
+      const configuredUrl = process.env.APP_URL?.trim();
+      const serverOrigin = configuredUrl && /^https?:\/\//i.test(configuredUrl)
+        ? configuredUrl
+        : `${proto}://${host}`;
+
+      const builtZip = buildEquipmentAndroidApkProject({
+        app: bundleApp,
+        equipment: bundleEquipment,
+        categories: bundleCategories,
+        contents: bundleContents,
+        serverOrigin,
+      });
+
+      const safeDownloadName = `${sanitizeModelFileToken(builtZip.modelToken)}`;
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', `attachment; filename="Lion_${safeDownloadName}_Android_APK_Project.zip"`);
+      res.setHeader('X-Lion-APK-Target', builtZip.apkFileName);
+      res.setHeader('X-Lion-Application-Id', builtZip.applicationId);
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(builtZip.zipBuffer);
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Erro ao gerar pacote Android APK do equipamento.',
+      });
+    }
+  };
+
+  app.get('/api/apps/:slugOrId/android-project', requireCentralAccess, (req: AuthenticatedRequest, res) => {
+    serveAndroidApkProject(req, res, true);
+  });
+
+  app.get('/api/public/equipment/:slugOrId/android-project', (req, res) => {
+    serveAndroidApkProject(req, res, false);
+  });
 
   app.delete('/api/apps/:id', requireCentralAccess, (req: AuthenticatedRequest, res) => {
     const id = String(req.params.id || '').trim();

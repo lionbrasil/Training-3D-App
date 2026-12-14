@@ -1,9 +1,12 @@
 import {
+  checkStorageQuotaForFile,
+  delete3DModelFromCacheStorage,
   deleteBinary3DAssetLocal,
   getAllEquipment3DOverridesLocal,
   getBinary3DAssetLocal,
   getEquipment3DOverrideLocal,
   listLibraryModels3DLocal,
+  save3DModelToCacheStorage,
   saveBinary3DAssetLocal,
   saveEquipment3DOverrideLocal,
 } from '../db/indexedDb';
@@ -14,6 +17,7 @@ import {
   EquipmentModel,
   LocalEquipment3DModelRecord,
   Model3DAsset,
+  RemoteModel3DItem,
 } from '../types/mining';
 import { parseJsonResponseSafe, validateLocal3DFile } from '../utils/security';
 import { buildAppAssetUrl, buildAuthHeaders } from './authService';
@@ -25,6 +29,7 @@ import {
   computeBufferSha256,
   inferModel3DFormat,
 } from './model3dLibraryService';
+import { downloadRemoteModelBinary } from './remote3DLibraryService';
 import {
   validateAndInspect3DFile,
   Validated3DModelReport,
@@ -35,9 +40,11 @@ export const ORIGINAL_BUILTIN_MODEL_ID = 'default-procedural-3d';
 export type ImportInstallMode = 'add' | 'replace_active' | 'set_default';
 
 export interface ImportProgressInfo {
-  stage: 'reading' | 'downloading' | 'validating' | 'saving' | 'done';
+  stage: 'quota' | 'reading' | 'downloading' | 'validating' | 'saving' | 'done';
   percent: number;
   message: string;
+  receivedBytes?: number;
+  totalBytes?: number;
 }
 
 export class Duplicate3DModelError extends Error {
@@ -309,7 +316,13 @@ export async function saveValidatedBufferForEquipment(params: {
   targetModelIdToReplace?: string;
   driveFileId?: string;
   driveFolderId?: string;
+  remoteUrl?: string;
+  remoteFileId?: string;
+  remoteVersionTag?: string;
+  remoteUpdatedAt?: string;
+  sourceUrlOrigin?: string;
   syncToServerIfAdmin?: boolean;
+  skipQuotaCheck?: boolean;
   onProgress?: (info: ImportProgressInfo) => void;
 }): Promise<{
   record: LocalEquipment3DModelRecord;
@@ -329,16 +342,38 @@ export async function saveValidatedBufferForEquipment(params: {
     targetModelIdToReplace,
     driveFileId,
     driveFolderId,
+    remoteUrl,
+    remoteFileId,
+    remoteVersionTag,
+    remoteUpdatedAt,
+    sourceUrlOrigin,
     syncToServerIfAdmin = false,
+    skipQuotaCheck = false,
     onProgress,
   } = params;
 
+  if (!skipQuotaCheck) {
+    onProgress?.({
+      stage: 'quota',
+      percent: 45,
+      message: 'Verificando espaço disponível no armazenamento do dispositivo...',
+    });
+    const quotaCheck = await checkStorageQuotaForFile(buffer.byteLength);
+    if (!quotaCheck.enoughSpace) {
+      throw new Error(
+        quotaCheck.reason ||
+          'Espaço de armazenamento insuficiente no dispositivo para salvar este modelo 3D offline.'
+      );
+    }
+  }
+
   onProgress?.({
     stage: 'validating',
-    percent: 55,
+    percent: 58,
     message: 'Validando geometria e integridade do arquivo 3D...',
   });
 
+  // Strict rollback safety: validate BEFORE modifying active override or deleting previous model
   const report = await validateAndInspect3DFile(buffer, fileName);
   const sha256 = await computeBufferSha256(buffer);
   const currentOverride =
@@ -360,7 +395,7 @@ export async function saveValidatedBufferForEquipment(params: {
 
   onProgress?.({
     stage: 'saving',
-    percent: 80,
+    percent: 82,
     message: 'Instalando modelo 3D no armazenamento offline...',
   });
 
@@ -375,16 +410,18 @@ export async function saveValidatedBufferForEquipment(params: {
   const displayName =
     customName?.trim() || cleanFileName.replace(/\.[^/.]+$/, '');
 
-  // Store binary in IndexedDB ASSETS_3D_BLOB
-  const blob = new Blob([buffer], { type: mimeType || 'model/gltf-binary' });
+  // Store binary in BOTH IndexedDB ASSETS_3D_BLOB and Cache Storage for resilient offline access
+  const resolvedMime = mimeType || 'model/gltf-binary';
+  const blob = new Blob([buffer], { type: resolvedMime });
   await saveBinary3DAssetLocal({
     id: targetId,
     blob,
     fileName: cleanFileName,
-    mimeType: mimeType || 'model/gltf-binary',
+    mimeType: resolvedMime,
     size: buffer.byteLength,
     savedAt: now,
   });
+  await save3DModelToCacheStorage(targetId, blob, cleanFileName, resolvedMime).catch(() => {});
 
   const serverResult = await bestEffortUploadToServerIfEligible(
     targetId,
@@ -419,6 +456,11 @@ export async function saveValidatedBufferForEquipment(params: {
     partNames: report.partNames,
     driveFileId: driveFileId || existingModel?.driveFileId,
     driveFolderId: driveFolderId || existingModel?.driveFolderId,
+    remoteUrl: remoteUrl || existingModel?.remoteUrl,
+    remoteFileId: remoteFileId || existingModel?.remoteFileId,
+    remoteVersionTag: remoteVersionTag || existingModel?.remoteVersionTag,
+    remoteUpdatedAt: remoteUpdatedAt || existingModel?.remoteUpdatedAt,
+    sourceUrlOrigin: sourceUrlOrigin || existingModel?.sourceUrlOrigin,
     fileServerUrl: serverResult.fileServerUrl || existingModel?.fileServerUrl,
     importedAt: existingModel?.importedAt || now,
     updatedAt: now,
@@ -567,6 +609,85 @@ export async function importDriveFileForEquipment(params: {
   });
 }
 
+export async function installRemoteModel3DForEquipment(params: {
+  equipment: EquipmentModel;
+  remoteItem: RemoteModel3DItem;
+  appSlugOrId?: string;
+  sourceUrlOrigin?: string;
+  preloadedBuffer?: ArrayBuffer;
+  customName?: string;
+  role?: Equipment3DModelRole;
+  mode?: ImportInstallMode;
+  replaceDuplicateIfFound?: boolean;
+  targetModelIdToReplace?: string;
+  syncToServerIfAdmin?: boolean;
+  signal?: AbortSignal;
+  onProgress?: (info: ImportProgressInfo) => void;
+}) {
+  const { remoteItem } = params;
+  if (remoteItem.sizeBytes && remoteItem.sizeBytes > 0) {
+    params.onProgress?.({
+      stage: 'quota',
+      percent: 4,
+      message: 'Verificando espaço disponível antes do download...',
+    });
+    const quota = await checkStorageQuotaForFile(remoteItem.sizeBytes);
+    if (!quota.enoughSpace) {
+      throw new Error(
+        quota.reason ||
+          'Espaço de armazenamento insuficiente no dispositivo para baixar e instalar este modelo.'
+      );
+    }
+  }
+
+  let buffer = params.preloadedBuffer;
+  if (!buffer) {
+    params.onProgress?.({
+      stage: 'downloading',
+      percent: 6,
+      receivedBytes: 0,
+      totalBytes: remoteItem.sizeBytes || 0,
+      message: `Baixando "${remoteItem.fileName}" da biblioteca configurada...`,
+    });
+
+    buffer = await downloadRemoteModelBinary(remoteItem, {
+      appSlugOrId: params.appSlugOrId,
+      signal: params.signal,
+      onProgress: (p) => {
+        const scaled = Math.min(54, Math.max(8, Math.round(p.percent * 0.54)));
+        params.onProgress?.({
+          stage: 'downloading',
+          percent: scaled,
+          receivedBytes: p.receivedBytes,
+          totalBytes: p.totalBytes,
+          message: `Baixando "${remoteItem.fileName}" (${p.percent}%)...`,
+        });
+      },
+    });
+  }
+
+  return saveValidatedBufferForEquipment({
+    equipment: params.equipment,
+    buffer,
+    fileName: remoteItem.fileName,
+    mimeType: remoteItem.mimeType || 'model/gltf-binary',
+    customName: params.customName || remoteItem.name,
+    role: params.role || 'custom',
+    source: remoteItem.sourceType === 'google_drive' ? 'google_drive' : 'remote_url',
+    mode: params.mode || 'replace_active',
+    replaceDuplicateIfFound: params.replaceDuplicateIfFound,
+    targetModelIdToReplace: params.targetModelIdToReplace,
+    driveFileId: remoteItem.driveFileId,
+    remoteUrl: remoteItem.downloadUrl,
+    remoteFileId: remoteItem.driveFileId || remoteItem.id,
+    remoteVersionTag: remoteItem.versionTag,
+    remoteUpdatedAt: remoteItem.updatedAt,
+    sourceUrlOrigin: params.sourceUrlOrigin,
+    syncToServerIfAdmin: params.syncToServerIfAdmin,
+    onProgress: params.onProgress,
+  });
+}
+
 export async function activateEquipment3DModel(
   equipment: EquipmentModel,
   modelId: string
@@ -660,6 +781,7 @@ export async function deleteEquipment3DModel(
   );
   if (!stillReferenced) {
     await deleteBinary3DAssetLocal(modelId).catch(() => {});
+    await delete3DModelFromCacheStorage(modelId).catch(() => {});
   }
 
   let nextActiveId = current.activeModelId;
@@ -730,6 +852,7 @@ export async function cleanUnusedEquipment3DModels(
     );
     if (!referencedElsewhere) {
       await deleteBinary3DAssetLocal(model.id).catch(() => {});
+      await delete3DModelFromCacheStorage(model.id).catch(() => {});
     }
   }
 

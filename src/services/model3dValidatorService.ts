@@ -9,6 +9,8 @@ export interface GlbBinaryHeaderInfo {
   valid: boolean;
   version?: number;
   declaredByteLength?: number;
+  meshCountHint?: number;
+  partNamesHint?: string[];
   error?: string;
 }
 
@@ -69,16 +71,54 @@ export function inspectGlbBinaryHeader(buffer: ArrayBuffer): GlbBinaryHeaderInfo
     };
   }
 
-  // First chunk in GLB 2.0 must be JSON (0x4E4F534A)
+  // First chunk in GLB 2.0 must be JSON (0x4E4F534A) and parse cleanly
   if (version === 2) {
     const chunk0Length = view.getUint32(12, true);
     const chunk0Type = view.getUint32(16, true);
-    if (chunk0Type !== 0x4e4f534a || 20 + chunk0Length > buffer.byteLength) {
+    if (chunk0Type !== 0x4e4f534a || chunk0Length <= 2 || 20 + chunk0Length > buffer.byteLength) {
       return {
         valid: false,
         version,
         declaredByteLength,
         error: 'Bloco JSON inicial do arquivo GLB está corrompido.',
+      };
+    }
+    try {
+      const jsonBytes = new Uint8Array(buffer, 20, chunk0Length);
+      const jsonText = new TextDecoder().decode(jsonBytes).replace(/\0+$/, '').trim();
+      const parsed = JSON.parse(jsonText) as {
+        asset?: { version?: string };
+        meshes?: Array<{ name?: string }>;
+        nodes?: Array<{ name?: string; mesh?: number }>;
+      };
+      if (!parsed || typeof parsed !== 'object' || !parsed.asset?.version) {
+        return {
+          valid: false,
+          version,
+          declaredByteLength,
+          error: 'Cabeçalho JSON interno do GLB está incompleto (asset.version ausente).',
+        };
+      }
+      const meshNames = (Array.isArray(parsed.meshes) ? parsed.meshes : [])
+        .map((m) => (typeof m?.name === 'string' ? m.name.trim() : ''))
+        .filter(Boolean);
+      const nodeMeshNames = (Array.isArray(parsed.nodes) ? parsed.nodes : [])
+        .filter((n) => typeof n?.mesh === 'number' && typeof n?.name === 'string' && n.name.trim())
+        .map((n) => String(n.name).trim());
+      const combined = Array.from(new Set([...nodeMeshNames, ...meshNames])).slice(0, 120);
+      return {
+        valid: true,
+        version,
+        declaredByteLength,
+        meshCountHint: Array.isArray(parsed.meshes) ? parsed.meshes.length : 0,
+        partNamesHint: combined,
+      };
+    } catch {
+      return {
+        valid: false,
+        version,
+        declaredByteLength,
+        error: 'Bloco JSON interno do arquivo GLB contém sintaxe inválida ou corrompida.',
       };
     }
   }
@@ -188,13 +228,18 @@ function countSceneStats(root: THREE.Object3D): {
   triangleCount: number;
   partNames: string[];
   boundingBoxSize: [number, number, number] | null;
+  missingNormalsCount: number;
+  hasInvalidBounds: boolean;
 } {
   let meshCount = 0;
   let triangleCount = 0;
+  let missingNormalsCount = 0;
   const materialSet = new Set<THREE.Material>();
   const textureSet = new Set<THREE.Texture>();
   const partNames: string[] = [];
   const seenNames = new Set<string>();
+
+  root.updateMatrixWorld(true);
 
   root.traverse((obj) => {
     const mesh = obj as THREE.Mesh;
@@ -202,13 +247,16 @@ function countSceneStats(root: THREE.Object3D): {
     meshCount += 1;
 
     const cleanName = (mesh.name || mesh.parent?.name || '').trim();
-    if (cleanName && !seenNames.has(cleanName) && partNames.length < 48) {
+    if (cleanName && !seenNames.has(cleanName) && partNames.length < 120) {
       seenNames.add(cleanName);
       partNames.push(cleanName);
     }
 
     const geom = mesh.geometry;
     if (geom) {
+      if (!geom.attributes?.normal) {
+        missingNormalsCount += 1;
+      }
       if (geom.index) {
         triangleCount += Math.round(geom.index.count / 3);
       } else if (geom.attributes?.position) {
@@ -233,16 +281,28 @@ function countSceneStats(root: THREE.Object3D): {
   });
 
   let boundingBoxSize: [number, number, number] | null = null;
+  let hasInvalidBounds = false;
   try {
     const box = new THREE.Box3().setFromObject(root);
     if (!box.isEmpty()) {
       const size = new THREE.Vector3();
       box.getSize(size);
-      boundingBoxSize = [
-        Number(size.x.toFixed(2)),
-        Number(size.y.toFixed(2)),
-        Number(size.z.toFixed(2)),
-      ];
+      if (
+        !Number.isFinite(size.x) ||
+        !Number.isFinite(size.y) ||
+        !Number.isFinite(size.z) ||
+        Math.max(size.x, size.y, size.z) <= 0
+      ) {
+        hasInvalidBounds = true;
+      } else {
+        boundingBoxSize = [
+          Number(size.x.toFixed(2)),
+          Number(size.y.toFixed(2)),
+          Number(size.z.toFixed(2)),
+        ];
+      }
+    } else {
+      hasInvalidBounds = meshCount > 0;
     }
   } catch {
     boundingBoxSize = null;
@@ -255,6 +315,8 @@ function countSceneStats(root: THREE.Object3D): {
     triangleCount,
     partNames,
     boundingBoxSize,
+    missingNormalsCount,
+    hasInvalidBounds,
   };
 }
 
@@ -285,11 +347,19 @@ export async function validateAndInspect3DFile(
   }
 
   const warnings: string[] = [];
+  let headerMeshHint = 1;
+  let headerPartNamesHint: string[] = [];
 
   if (format === 'glb') {
     const header = inspectGlbBinaryHeader(buffer);
     if (!header.valid) {
       throw new Error(header.error || 'Arquivo GLB corrompido.');
+    }
+    if (typeof header.meshCountHint === 'number') {
+      headerMeshHint = header.meshCountHint;
+    }
+    if (Array.isArray(header.partNamesHint)) {
+      headerPartNamesHint = header.partNamesHint;
     }
   } else if (format === 'gltf') {
     const text = new TextDecoder().decode(buffer);
@@ -297,6 +367,7 @@ export async function validateAndInspect3DFile(
     if (!gltfInfo.valid) {
       throw new Error(gltfInfo.error || 'Arquivo GLTF inválido.');
     }
+    headerMeshHint = gltfInfo.meshCountHint;
   }
 
   // In non-browser / headless test environments without DOM Image/Worker, return validated header summary cleanly
@@ -306,17 +377,20 @@ export async function validateAndInspect3DFile(
     typeof URL !== 'undefined';
 
   if (!hasBrowserDom) {
+    if (headerMeshHint === 0 && (format === 'glb' || format === 'gltf')) {
+      throw new Error('O arquivo 3D não contém malhas (0 meshes declaradas).');
+    }
     return {
       valid: true,
       format,
       fileName,
       sizeBytes: buffer.byteLength,
-      meshCount: format === 'gltf' ? 1 : 1,
+      meshCount: headerMeshHint,
       materialCount: 0,
       textureCount: 0,
       triangleCount: 0,
       animationCount: 0,
-      partNames: [],
+      partNames: headerPartNamesHint,
       boundingBoxSize: null,
       warnings,
     };
@@ -353,6 +427,14 @@ export async function validateAndInspect3DFile(
       if (stats.meshCount === 0) {
         throw new Error('O arquivo 3D foi lido, mas não contém nenhuma malha visível (0 meshes).');
       }
+      if (stats.hasInvalidBounds) {
+        throw new Error('O arquivo 3D possui coordenadas inválidas ou escala zerada.');
+      }
+      if (stats.missingNormalsCount > 0) {
+        warnings.push(
+          `${stats.missingNormalsCount} malha(s) sem normais de vértice: normais serão recalculadas automaticamente na exibição.`
+        );
+      }
       if (stats.triangleCount > 1_500_000) {
         warnings.push(
           `Modelo pesado (${stats.triangleCount.toLocaleString('pt-BR')} triângulos). Pode exigir mais memória em celulares.`
@@ -369,7 +451,7 @@ export async function validateAndInspect3DFile(
         textureCount: stats.textureCount,
         triangleCount: stats.triangleCount,
         animationCount: Array.isArray(gltf.animations) ? gltf.animations.length : 0,
-        partNames: stats.partNames,
+        partNames: stats.partNames.length > 0 ? stats.partNames : headerPartNamesHint,
         boundingBoxSize: stats.boundingBoxSize,
         warnings,
       };

@@ -1158,3 +1158,124 @@ export async function requestPersistentStorageAndEstimate(): Promise<StorageQuot
   };
 }
 
+export const CACHE_3D_MODELS_NAME = 'lion-mining-3d-cache-v1';
+
+function build3DCacheRequestKey(assetId: string): string {
+  const safeId = encodeURIComponent(assetId.trim());
+  return `/offline-3d-models/${safeId}.glb`;
+}
+
+export async function save3DModelToCacheStorage(params: {
+  id: string;
+  blob: Blob;
+  fileName: string;
+  mimeType?: string;
+}): Promise<boolean> {
+  if (typeof window === 'undefined' || !('caches' in window)) return false;
+  try {
+    const cache = await window.caches.open(CACHE_3D_MODELS_NAME);
+    const key = build3DCacheRequestKey(params.id);
+    const response = new Response(params.blob, {
+      status: 200,
+      headers: {
+        'Content-Type': params.mimeType || 'model/gltf-binary',
+        'Content-Length': String(params.blob.size),
+        'X-Lion-File-Name': encodeURIComponent(params.fileName || 'model.glb'),
+        'X-Lion-Cached-At': new Date().toISOString(),
+      },
+    });
+    await cache.put(key, response);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function get3DModelFromCacheStorage(
+  assetId: string
+): Promise<{ blob: Blob; fileName: string; mimeType: string } | null> {
+  if (typeof window === 'undefined' || !('caches' in window)) return null;
+  try {
+    const cache = await window.caches.open(CACHE_3D_MODELS_NAME);
+    const match = await cache.match(build3DCacheRequestKey(assetId));
+    if (!match) return null;
+    const blob = await match.blob();
+    if (!blob || blob.size <= 0) return null;
+    const rawName = match.headers.get('X-Lion-File-Name') || `${assetId}.glb`;
+    let fileName = rawName;
+    try {
+      fileName = decodeURIComponent(rawName);
+    } catch {
+      fileName = rawName;
+    }
+    return {
+      blob,
+      fileName,
+      mimeType: match.headers.get('Content-Type') || 'model/gltf-binary',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function delete3DModelFromCacheStorage(assetId: string): Promise<void> {
+  if (typeof window === 'undefined' || !('caches' in window)) return;
+  try {
+    const cache = await window.caches.open(CACHE_3D_MODELS_NAME);
+    await cache.delete(build3DCacheRequestKey(assetId));
+  } catch {
+    // ignore cache cleanup error
+  }
+}
+
+export interface StorageQuotaCheckResult {
+  ok: boolean;
+  persisted: boolean;
+  usageBytes: number;
+  quotaBytes: number;
+  availableBytes: number;
+  requiredBytes: number;
+  reason?: string;
+}
+
+export async function checkStorageQuotaForFile(
+  requiredBytes: number
+): Promise<StorageQuotaCheckResult> {
+  const status = await requestPersistentStorageAndEstimate();
+  if (!status.supported || status.quotaBytes <= 0) {
+    return {
+      ok: true,
+      persisted: status.persisted,
+      usageBytes: status.usageBytes,
+      quotaBytes: status.quotaBytes,
+      availableBytes: Number.MAX_SAFE_INTEGER,
+      requiredBytes,
+    };
+  }
+  const availableBytes = Math.max(0, status.quotaBytes - status.usageBytes);
+  // Reserve 15% safety headroom alongside the file size
+  const neededWithHeadroom = Math.round(Math.max(0, requiredBytes) * 1.15);
+  if (requiredBytes > 0 && availableBytes < neededWithHeadroom) {
+    const reqMb = (requiredBytes / (1024 * 1024)).toFixed(1);
+    const availMb = (availableBytes / (1024 * 1024)).toFixed(1);
+    return {
+      ok: false,
+      persisted: status.persisted,
+      usageBytes: status.usageBytes,
+      quotaBytes: status.quotaBytes,
+      availableBytes,
+      requiredBytes,
+      reason: `Espaço insuficiente no dispositivo: o modelo requer ~${reqMb} MB, mas há ${availMb} MB disponíveis no armazenamento local. Exclua modelos antigos não utilizados.`,
+    };
+  }
+  return {
+    ok: true,
+    persisted: status.persisted,
+    usageBytes: status.usageBytes,
+    quotaBytes: status.quotaBytes,
+    availableBytes,
+    requiredBytes,
+  };
+}
+
+

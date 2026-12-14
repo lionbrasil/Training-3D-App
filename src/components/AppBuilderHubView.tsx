@@ -1601,6 +1601,13 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
                               try {
                                 await onMutatePublication(pkg.id, 'publish');
                                 onNotify(`Publicação de "${pkg.appName}" atualizada!`, 'success');
+                              } catch (err) {
+                                onNotify(
+                                  err instanceof Error
+                                    ? err.message
+                                    : 'Erro ao alterar estado de publicação do aplicativo.',
+                                  'error'
+                                );
                               } finally {
                                 setMutatingAppId(null);
                               }
@@ -1620,6 +1627,13 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
                                 try {
                                   await onMutatePublication(pkg.id, 'unpublish');
                                   onNotify(`Aplicativo "${pkg.appName}" despublicado.`, 'info');
+                                } catch (err) {
+                                  onNotify(
+                                    err instanceof Error
+                                      ? err.message
+                                      : 'Erro ao despublicar o aplicativo.',
+                                    'error'
+                                  );
                                 } finally {
                                   setMutatingAppId(null);
                                 }
@@ -1638,6 +1652,13 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
                                 try {
                                   await onMutatePublication(pkg.id, 'reactivate');
                                   onNotify(`Link de "${pkg.appName}" reativado!`, 'success');
+                                } catch (err) {
+                                  onNotify(
+                                    err instanceof Error
+                                      ? err.message
+                                      : 'Erro ao reativar link do aplicativo.',
+                                    'error'
+                                  );
                                 } finally {
                                   setMutatingAppId(null);
                                 }
@@ -1658,6 +1679,13 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
                                 try {
                                   await onMutatePublication(pkg.id, 'revoke');
                                   onNotify(`Link de "${pkg.appName}" revogado.`, 'info');
+                                } catch (err) {
+                                  onNotify(
+                                    err instanceof Error
+                                      ? err.message
+                                      : 'Erro ao revogar link do aplicativo.',
+                                    'error'
+                                  );
                                 } finally {
                                   setMutatingAppId(null);
                                 }

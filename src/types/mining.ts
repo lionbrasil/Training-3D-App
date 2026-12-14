@@ -183,7 +183,61 @@ export interface Model3DAsset {
 
 export type Equipment3DModelRole = 'original' | 'custom' | 'component' | 'complementary';
 
-export type Equipment3DModelSource = 'builtin' | 'device' | 'google_drive' | 'library';
+export type Equipment3DModelSource =
+  | 'builtin'
+  | 'device'
+  | 'google_drive'
+  | 'library'
+  | 'remote_url';
+
+export type Model3DLibrarySourceType =
+  | 'auto'
+  | 'google_drive'
+  | 'json_manifest'
+  | 'github'
+  | 'direct_glb';
+
+export type Model3DLibraryConnectionStatus =
+  | 'untested'
+  | 'connected'
+  | 'auth_required'
+  | 'error';
+
+export type Model3DSyncStatusBadge =
+  | 'NOVO MODELO DISPONÍVEL'
+  | 'MODELO JÁ INSTALADO'
+  | 'ATUALIZAÇÃO DISPONÍVEL'
+  | 'MODELO ATUALIZADO';
+
+export interface AppModel3DLibraryConfig {
+  libraryName: string;
+  equipmentId: string;
+  sourceUrl: string;
+  sourceType?: Model3DLibrarySourceType;
+  description?: string;
+  connectionStatus?: Model3DLibraryConnectionStatus;
+  lastSyncAt?: string;
+  lastSyncCount?: number;
+  lastError?: string;
+}
+
+export interface RemoteModel3DItem {
+  id: string;
+  name: string;
+  fileName: string;
+  downloadUrl: string;
+  proxyRequired?: boolean;
+  mimeType?: string;
+  sizeBytes?: number;
+  updatedAt?: string;
+  versionTag?: string;
+  equipmentId?: string;
+  format: 'glb' | 'gltf' | 'stl' | 'obj';
+  sourceType: Exclude<Model3DLibrarySourceType, 'auto'>;
+  driveFileId?: string;
+  sha256Hint?: string;
+  description?: string;
+}
 
 export interface LocalEquipment3DModelRecord {
   id: string;
@@ -207,6 +261,11 @@ export interface LocalEquipment3DModelRecord {
   driveFolderId?: string;
   fileServerUrl?: string;
   fileDataUrl?: string;
+  remoteUrl?: string;
+  remoteFileId?: string;
+  remoteVersionTag?: string;
+  remoteUpdatedAt?: string;
+  sourceUrlOrigin?: string;
   importedAt: string;
   updatedAt: string;
 }
@@ -741,6 +800,7 @@ export interface EquipmentPublishedSnapshot {
   selectedGalleryIds: string[];
   externalLinks: AppExternalLinkItem[];
   enabledSections: AppModuleSectionId[];
+  model3DLibraryConfig?: AppModel3DLibraryConfig;
   equipment: EquipmentModel | null;
   categories: TechnicalCategory[];
   contents: TrainingContent[];
@@ -774,6 +834,7 @@ export interface ScopedAppPackage {
   allowedUserIds?: string[];
   enabledSections?: AppModuleSectionId[];
   externalLinks?: AppExternalLinkItem[];
+  model3DLibraryConfig?: AppModel3DLibraryConfig;
   version: number;
   publishedVersion?: number;
   publishedAt?: string;

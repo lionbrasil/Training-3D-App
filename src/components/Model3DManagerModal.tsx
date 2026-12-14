@@ -48,6 +48,7 @@ import {
   ImportProgressInfo,
   importDeviceFileForEquipment,
   importDriveFileForEquipment,
+  installRemoteModel3DForEquipment,
   loadResolvedEquipment3DState,
   ORIGINAL_BUILTIN_MODEL_ID,
   ResolvedEquipment3DState,
@@ -61,22 +62,38 @@ import {
   Validated3DModelReport,
 } from '../services/model3dValidatorService';
 import {
+  ComponentCompatibilityIssue,
+  computeRemoteModelSyncStatus,
+  detectComponentCompatibilityIssue,
+  downloadRemoteModelBinary,
+  listRemoteModelsForApp,
+} from '../services/remote3DLibraryService';
+import {
+  AppModel3DLibraryConfig,
   Equipment3DModelRole,
   EquipmentModel,
   LocalEquipment3DModelRecord,
+  RemoteModel3DItem,
 } from '../types/mining';
 import { validateLocal3DFile } from '../utils/security';
+import { Model3DPreviewModal } from './Model3DPreviewModal';
 
-export type Model3DManagerTab = 'device' | 'drive' | 'my_models';
+export type Model3DManagerTab = 'device' | 'drive' | 'my_models' | 'remote_library';
 
 interface Model3DManagerModalProps {
   isOpen: boolean;
   initialTab?: Model3DManagerTab;
   equipment: EquipmentModel;
   appId?: string;
+  appSlugOrId?: string;
+  model3DLibraryConfig?: AppModel3DLibraryConfig;
   canSyncServer?: boolean;
   onClose: () => void;
   onStateChanged: (resolved: ResolvedEquipment3DState) => void;
+  onComponentCompatibilityIssue?: (
+    issue: ComponentCompatibilityIssue,
+    installedModelName: string
+  ) => void;
 }
 
 const ROLE_LABELS: Record<Equipment3DModelRole, string> = {
@@ -102,10 +119,14 @@ export const Model3DManagerModal: React.FC<Model3DManagerModalProps> = ({
   initialTab = 'my_models',
   equipment,
   appId,
+  appSlugOrId,
+  model3DLibraryConfig,
   canSyncServer = false,
   onClose,
   onStateChanged,
+  onComponentCompatibilityIssue,
 }) => {
+  const hasRemoteLibrary = Boolean(model3DLibraryConfig?.sourceUrl?.trim());
   const [activeTab, setActiveTab] = useState<Model3DManagerTab>(initialTab);
   const [resolved, setResolved] = useState<ResolvedEquipment3DState | null>(null);
   const [storageInfo, setStorageInfo] = useState<StorageQuotaStatus | null>(null);
@@ -129,9 +150,24 @@ export const Model3DManagerModal: React.FC<Model3DManagerModalProps> = ({
   const [importProgress, setImportProgress] = useState<ImportProgressInfo | null>(null);
   const [duplicateConflict, setDuplicateConflict] = useState<{
     existing: LocalEquipment3DModelRecord;
-    source: 'device' | 'drive';
+    source: 'device' | 'drive' | 'remote';
     driveFile?: DriveFileItem;
+    remoteItem?: RemoteModel3DItem;
   } | null>(null);
+
+  // Remote App Library (BIBLIOTECA DE MODELOS 3D) state
+  const [remoteModels, setRemoteModels] = useState<RemoteModel3DItem[]>([]);
+  const [remoteLoading, setRemoteLoading] = useState(false);
+  const [remoteError, setRemoteError] = useState<string | null>(null);
+  const [remoteErrorCode, setRemoteErrorCode] = useState<string | undefined>(undefined);
+  const [remoteSearch, setRemoteSearch] = useState('');
+  const [previewRemoteItem, setPreviewRemoteItem] = useState<RemoteModel3DItem | null>(null);
+  const [previewLocalBuffer, setPreviewLocalBuffer] = useState<ArrayBuffer | null>(null);
+  const [confirmOverwriteRemote, setConfirmOverwriteRemote] = useState<{
+    item: RemoteModel3DItem;
+    preloadedBuffer?: ArrayBuffer;
+  } | null>(null);
+  const remoteAbortRef = useRef<AbortController | null>(null);
 
   // Google Drive folder state
   const [driveConnected, setDriveConnected] = useState(hasDriveAccessToken());
@@ -151,6 +187,46 @@ export const Model3DManagerModal: React.FC<Model3DManagerModalProps> = ({
   const [deleteTarget, setDeleteTarget] = useState<LocalEquipment3DModelRecord | null>(null);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
 
+  const checkCompatibilityAfterInstall = useCallback(
+    (partNames: string[], installedName: string) => {
+      if (!onComponentCompatibilityIssue) return;
+      const issue = detectComponentCompatibilityIssue(
+        equipment.trainingProject?.components,
+        equipment.trainingProject?.annotations,
+        partNames
+      );
+      if (issue.needsMapping) {
+        onComponentCompatibilityIssue(issue, installedName);
+      }
+    },
+    [equipment.trainingProject, onComponentCompatibilityIssue]
+  );
+
+  const refreshRemoteLibrary = useCallback(async () => {
+    if (!hasRemoteLibrary && !appSlugOrId && !appId) return;
+    setRemoteLoading(true);
+    setRemoteError(null);
+    setRemoteErrorCode(undefined);
+    try {
+      const res = await listRemoteModelsForApp({
+        appSlugOrId: appSlugOrId || appId,
+        config: model3DLibraryConfig,
+        equipmentId: equipment.id,
+      });
+      setRemoteModels(res.models);
+      if (!res.ok && res.error) {
+        setRemoteError(res.error);
+        setRemoteErrorCode(res.errorCode);
+      }
+    } catch (err) {
+      setRemoteError(
+        err instanceof Error ? err.message : 'Erro ao consultar Biblioteca 3D configurada.'
+      );
+    } finally {
+      setRemoteLoading(false);
+    }
+  }, [hasRemoteLibrary, appSlugOrId, appId, model3DLibraryConfig, equipment.id]);
+
   const refreshState = useCallback(async () => {
     const [nextResolved, nextStorage] = await Promise.all([
       loadResolvedEquipment3DState(equipment),
@@ -165,12 +241,20 @@ export const Model3DManagerModal: React.FC<Model3DManagerModalProps> = ({
   }, [equipment]);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      remoteAbortRef.current?.abort();
+      remoteAbortRef.current = null;
+      return;
+    }
     setActiveTab(initialTab);
     setStatusMessage(null);
     setDuplicateConflict(null);
+    setConfirmOverwriteRemote(null);
     void refreshState();
-  }, [isOpen, initialTab, refreshState]);
+    if (hasRemoteLibrary || initialTab === 'remote_library') {
+      void refreshRemoteLibrary();
+    }
+  }, [isOpen, initialTab, refreshState, hasRemoteLibrary, refreshRemoteLibrary]);
 
   useEffect(() => {
     const unsub = initGoogleDriveAuth((user, hasToken) => {
@@ -242,6 +326,7 @@ export const Model3DManagerModal: React.FC<Model3DManagerModalProps> = ({
       });
       setResolved(res.resolved);
       onStateChanged(res.resolved);
+      checkCompatibilityAfterInstall(res.report.partNames, res.record.name);
       setStagedFile(null);
       setStagedBuffer(null);
       setStagedReport(null);
@@ -287,6 +372,7 @@ export const Model3DManagerModal: React.FC<Model3DManagerModalProps> = ({
       });
       setResolved(res.resolved);
       onStateChanged(res.resolved);
+      checkCompatibilityAfterInstall(res.report.partNames, res.record.name);
       setImportProgress(null);
       setTargetReplaceModelId(null);
       setStatusMessage({
@@ -391,6 +477,7 @@ export const Model3DManagerModal: React.FC<Model3DManagerModalProps> = ({
       });
       setResolved(res.resolved);
       onStateChanged(res.resolved);
+      checkCompatibilityAfterInstall(res.report.partNames, res.record.name);
       setImportProgress(null);
       setStatusMessage({
         type: 'success',
@@ -416,6 +503,155 @@ export const Model3DManagerModal: React.FC<Model3DManagerModalProps> = ({
       );
     } finally {
       setImportingDriveFileId(null);
+    }
+  };
+
+  const triggerBufferFileDownload = (buf: ArrayBuffer, fileName: string) => {
+    const blob = new Blob([buf], { type: 'model/gltf-binary' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  };
+
+  const handleDownloadRemoteModelOnly = async (item: RemoteModel3DItem) => {
+    setBusyActionId(item.id);
+    setStatusMessage(null);
+    remoteAbortRef.current?.abort();
+    const controller = new AbortController();
+    remoteAbortRef.current = controller;
+    setImportProgress({
+      stage: 'downloading',
+      percent: 5,
+      receivedBytes: 0,
+      totalBytes: item.sizeBytes || 0,
+      message: `Baixando "${item.fileName}" para o dispositivo...`,
+    });
+    try {
+      const buf = await downloadRemoteModelBinary(item, {
+        appSlugOrId: appSlugOrId || appId,
+        signal: controller.signal,
+        onProgress: (p) => {
+          setImportProgress({
+            stage: 'downloading',
+            percent: p.percent,
+            receivedBytes: p.receivedBytes,
+            totalBytes: p.totalBytes,
+            message: `Baixando "${item.fileName}" (${p.percent}%)...`,
+          });
+        },
+      });
+      triggerBufferFileDownload(buf, item.fileName);
+      setImportProgress(null);
+      setStatusMessage({
+        type: 'success',
+        text: `Download de "${item.fileName}" concluído.`,
+      });
+    } catch (err) {
+      setImportProgress(null);
+      if (!controller.signal.aborted) {
+        setStatusMessage({
+          type: 'error',
+          text: err instanceof Error ? err.message : 'Falha ao baixar modelo remoto.',
+        });
+      }
+    } finally {
+      setBusyActionId(null);
+    }
+  };
+
+  const executeInstallRemoteModel = async (params: {
+    item: RemoteModel3DItem;
+    mode: ImportInstallMode;
+    preloadedBuffer?: ArrayBuffer;
+    replaceDuplicate?: boolean;
+  }) => {
+    const { item, mode, preloadedBuffer, replaceDuplicate = false } = params;
+    setBusyActionId(item.id);
+    setStatusMessage(null);
+    setDuplicateConflict(null);
+    setConfirmOverwriteRemote(null);
+    setPreviewRemoteItem(null);
+    setPreviewLocalBuffer(null);
+    remoteAbortRef.current?.abort();
+    const controller = new AbortController();
+    remoteAbortRef.current = controller;
+
+    try {
+      const res = await installRemoteModel3DForEquipment({
+        equipment,
+        remoteItem: item,
+        appSlugOrId: appSlugOrId || appId,
+        sourceUrlOrigin: model3DLibraryConfig?.sourceUrl,
+        preloadedBuffer,
+        mode,
+        replaceDuplicateIfFound: replaceDuplicate,
+        syncToServerIfAdmin: canSyncServer,
+        signal: controller.signal,
+        onProgress: setImportProgress,
+      });
+      setResolved(res.resolved);
+      onStateChanged(res.resolved);
+      checkCompatibilityAfterInstall(res.report.partNames, res.record.name);
+      setImportProgress(null);
+      setStatusMessage({
+        type: 'success',
+        text: `Modelo "${res.record.name}" baixado, validado e instalado offline para ${res.resolved.equipmentLabel}.`,
+      });
+      const nextQuota = await requestPersistentStorageAndEstimate();
+      setStorageInfo(nextQuota);
+    } catch (err) {
+      setImportProgress(null);
+      if (err instanceof Duplicate3DModelError) {
+        setDuplicateConflict({
+          existing: err.existingModel,
+          source: 'remote',
+          remoteItem: item,
+        });
+        return;
+      }
+      if (!controller.signal.aborted) {
+        setStatusMessage({
+          type: 'error',
+          text: err instanceof Error ? err.message : 'Falha ao instalar modelo da biblioteca.',
+        });
+      }
+    } finally {
+      setBusyActionId(null);
+    }
+  };
+
+  const handleRequestInstallRemoteModel = (
+    item: RemoteModel3DItem,
+    preloadedBuffer?: ArrayBuffer
+  ) => {
+    const existingSync = computeRemoteModelSyncStatus(item, resolved?.localModels || []);
+    if (existingSync.installedMatch && existingSync.badge === 'update_available') {
+      void executeInstallRemoteModel({
+        item,
+        mode: 'replace_active',
+        preloadedBuffer,
+        replaceDuplicate: true,
+      });
+      return;
+    }
+    const hasActiveCustom = Boolean(
+      resolved &&
+        (resolved.overrideState.models.length > 0 ||
+          (resolved.effectiveActiveAssetId && resolved.effectiveAssets.length > 0))
+    );
+    if (hasActiveCustom) {
+      setConfirmOverwriteRemote({ item, preloadedBuffer });
+    } else {
+      void executeInstallRemoteModel({
+        item,
+        mode: 'replace_active',
+        preloadedBuffer,
+      });
     }
   };
 
@@ -560,6 +796,16 @@ export const Model3DManagerModal: React.FC<Model3DManagerModalProps> = ({
     return driveFiles.filter((f) => f.name.toLowerCase().includes(q));
   }, [driveFiles, driveSearch]);
 
+  const filteredRemoteModels = useMemo(() => {
+    const q = remoteSearch.trim().toLowerCase();
+    if (!q) return remoteModels;
+    return remoteModels.filter(
+      (m) =>
+        m.name.toLowerCase().includes(q) ||
+        m.fileName.toLowerCase().includes(q)
+    );
+  }, [remoteModels, remoteSearch]);
+
   if (!isOpen) return null;
 
   const equipmentLabel =
@@ -598,9 +844,11 @@ export const Model3DManagerModal: React.FC<Model3DManagerModalProps> = ({
                   </span>
                   <span className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 font-medium text-slate-700 tabular-nums dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
                     <HardDrive className="h-3.5 w-3.5 text-emerald-500" />
-                    {localModels.length} modelo(s) local(is)
-                    {storageInfo?.supported && storageInfo.usageBytes > 0
-                      ? ` • ${formatBytesCompact(storageInfo.usageBytes)} usados`
+                    {localModels.length} instalado(s)
+                    {storageInfo?.supported
+                      ? ` • ${formatBytesCompact(storageInfo.usageBytes)} / ${formatBytesCompact(
+                          storageInfo.quotaBytes
+                        )}`
                       : ''}
                   </span>
                 </div>
@@ -619,11 +867,11 @@ export const Model3DManagerModal: React.FC<Model3DManagerModalProps> = ({
         </div>
 
         {/* Navigation Tabs */}
-        <div className="grid grid-cols-3 gap-1.5 border-b border-slate-200 bg-slate-100/70 p-2 dark:border-slate-800 dark:bg-slate-900/50">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 border-b border-slate-200 bg-slate-100/70 p-2 dark:border-slate-800 dark:bg-slate-900/50">
           <button
             type="button"
             onClick={() => setActiveTab('my_models')}
-            className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-bold transition sm:text-sm ${
+            className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-bold transition ${
               activeTab === 'my_models'
                 ? 'bg-amber-500 text-slate-950 shadow-sm'
                 : 'bg-white text-slate-700 hover:bg-slate-50 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
@@ -635,8 +883,26 @@ export const Model3DManagerModal: React.FC<Model3DManagerModalProps> = ({
 
           <button
             type="button"
+            onClick={() => {
+              setActiveTab('remote_library');
+              if (remoteModels.length === 0 && !remoteLoading) {
+                void refreshRemoteLibrary();
+              }
+            }}
+            className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-bold transition ${
+              activeTab === 'remote_library'
+                ? 'bg-amber-500 text-slate-950 shadow-sm'
+                : 'bg-white text-slate-700 hover:bg-slate-50 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
+            }`}
+          >
+            <Cloud className="h-4 w-4 shrink-0" />
+            <span className="truncate">Biblioteca 3D</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setActiveTab('device')}
-            className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-bold transition sm:text-sm ${
+            className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-bold transition ${
               activeTab === 'device'
                 ? 'bg-amber-500 text-slate-950 shadow-sm'
                 : 'bg-white text-slate-700 hover:bg-slate-50 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
@@ -649,14 +915,14 @@ export const Model3DManagerModal: React.FC<Model3DManagerModalProps> = ({
           <button
             type="button"
             onClick={() => setActiveTab('drive')}
-            className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-bold transition sm:text-sm ${
+            className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-bold transition ${
               activeTab === 'drive'
                 ? 'bg-amber-500 text-slate-950 shadow-sm'
                 : 'bg-white text-slate-700 hover:bg-slate-50 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
             }`}
           >
-            <Cloud className="h-4 w-4 shrink-0" />
-            <span className="truncate">Google Drive</span>
+            <FolderOpen className="h-4 w-4 shrink-0" />
+            <span className="truncate">Pasta Drive</span>
           </button>
         </div>
 
@@ -690,11 +956,20 @@ export const Model3DManagerModal: React.FC<Model3DManagerModalProps> = ({
           {importProgress && (
             <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5">
               <div className="mb-2 flex items-center justify-between gap-2 text-xs font-bold text-amber-800 dark:text-amber-200">
-                <span className="flex items-center gap-2">
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  {importProgress.message}
+                <span className="flex items-center gap-2 min-w-0 truncate">
+                  <Loader2 className="h-4 w-4 animate-spin shrink-0" />
+                  <span className="truncate">{importProgress.message}</span>
                 </span>
-                <span className="tabular-nums">{importProgress.percent}%</span>
+                <span className="tabular-nums shrink-0">
+                  {importProgress.receivedBytes
+                    ? `${formatBytesCompact(importProgress.receivedBytes)}${
+                        importProgress.totalBytes
+                          ? ` / ${formatBytesCompact(importProgress.totalBytes)}`
+                          : ''
+                      } • `
+                    : ''}
+                  {importProgress.percent}%
+                </span>
               </div>
               <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
                 <div
@@ -702,6 +977,211 @@ export const Model3DManagerModal: React.FC<Model3DManagerModalProps> = ({
                   style={{ width: `${importProgress.percent}%` }}
                 />
               </div>
+            </div>
+          )}
+
+          {/* TAB: BIBLIOTECA DE MODELOS 3D (SCOPED PER-APP URL) */}
+          {activeTab === 'remote_library' && (
+            <div className="space-y-4">
+              <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 sm:flex-row sm:items-center sm:justify-between dark:border-slate-800 dark:bg-slate-900/60">
+                <div className="min-w-0">
+                  <p className="text-xs font-mono uppercase tracking-wider text-amber-600 dark:text-amber-400">
+                    BIBLIOTECA DE MODELOS 3D
+                  </p>
+                  <h3 className="text-sm font-extrabold truncate">
+                    {model3DLibraryConfig?.libraryName || `Biblioteca 3D · ${equipmentLabel}`}
+                  </h3>
+                  <p className="text-xs text-slate-600 dark:text-slate-400">
+                    {model3DLibraryConfig?.description ||
+                      `Modelos .GLB/.GLTF oficiais vinculados exclusivamente a ${equipmentLabel}. Instale para usar 100% offline neste dispositivo.`}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={remoteLoading || !hasRemoteLibrary}
+                  onClick={() => void refreshRemoteLibrary()}
+                  className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 text-xs font-bold text-slate-800 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                >
+                  {remoteLoading ? (
+                    <Loader2 className="h-4 w-4 animate-spin text-amber-500" />
+                  ) : (
+                    <RefreshCw className="h-4 w-4 text-amber-500" />
+                  )}
+                  Atualizar Biblioteca
+                </button>
+              </div>
+
+              {!hasRemoteLibrary ? (
+                <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-300 bg-slate-50/70 px-4 py-10 text-center dark:border-slate-700 dark:bg-slate-900/40">
+                  <Cloud className="mb-3 h-10 w-10 text-slate-400" />
+                  <p className="text-sm font-bold text-slate-800 dark:text-slate-200">
+                    Nenhuma URL de banco 3D configurada para este equipamento
+                  </p>
+                  <p className="mt-1 max-w-md text-xs text-slate-600 dark:text-slate-400">
+                    O administrador pode vincular uma URL exclusiva de modelos .GLB/.GLTF nas configurações deste aplicativo, ou você pode importar diretamente do seu dispositivo.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('device')}
+                    className="mt-4 inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-amber-500 px-4 text-xs font-extrabold text-slate-950 hover:bg-amber-400"
+                  >
+                    <Upload className="h-4 w-4" />
+                    Importar do Dispositivo
+                  </button>
+                </div>
+              ) : (
+                <>
+                  {remoteErrorCode === 'DRIVE_AUTH_REQUIRED' && !driveConnected && (
+                    <div className="flex flex-col gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="text-xs text-amber-900 dark:text-amber-200">
+                        <p className="font-bold">Autorização Google Drive necessária</p>
+                        <p className="mt-0.5">
+                          Conecte sua conta Google em modo leitura para listar os arquivos privados desta pasta.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={driveConnecting}
+                        onClick={async () => {
+                          await handleConnectDrive();
+                          void refreshRemoteLibrary();
+                        }}
+                        className="min-h-[44px] shrink-0 rounded-lg border border-slate-300 bg-white px-4 text-xs font-bold text-slate-900 hover:bg-slate-50"
+                      >
+                        Sign in with Google
+                      </button>
+                    </div>
+                  )}
+
+                  {remoteError && remoteErrorCode !== 'DRIVE_AUTH_REQUIRED' && (
+                    <div className="flex items-start gap-2.5 rounded-xl border border-red-500/40 bg-red-500/10 p-3.5 text-xs text-red-800 dark:text-red-200">
+                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                      <span>{remoteError}</span>
+                    </div>
+                  )}
+
+                  {remoteModels.length > 0 && (
+                    <div className="relative">
+                      <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                      <input
+                        type="text"
+                        value={remoteSearch}
+                        onChange={(e) => setRemoteSearch(e.target.value)}
+                        placeholder="Filtrar modelos na biblioteca 3D..."
+                        className="min-h-[42px] w-full rounded-xl border border-slate-200 bg-slate-50 pl-9 pr-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+                      />
+                    </div>
+                  )}
+
+                  {remoteLoading ? (
+                    <div className="flex items-center justify-center gap-2 py-12 text-xs text-slate-500">
+                      <Loader2 className="h-5 w-5 animate-spin text-amber-500" />
+                      Carregando catálogo 3D de {equipmentLabel}...
+                    </div>
+                  ) : filteredRemoteModels.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-slate-300 p-8 text-center text-xs text-slate-500 dark:border-slate-700">
+                      Nenhum arquivo .GLB/.GLTF disponível nesta biblioteca no momento.
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {filteredRemoteModels.map((item) => {
+                        const sync = computeRemoteModelSyncStatus(item, localModels);
+                        const isBusy = busyActionId === item.id;
+                        const badgeClasses =
+                          sync.badge === 'new_available'
+                            ? 'border-sky-500/40 bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                            : sync.badge === 'update_available'
+                            ? 'border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                            : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300';
+
+                        return (
+                          <div
+                            key={item.id}
+                            className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900/70"
+                          >
+                            <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                              <div className="min-w-0 space-y-1.5">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <h4 className="truncate text-sm font-extrabold sm:text-base">
+                                    {item.name}
+                                  </h4>
+                                  <span className="rounded-md border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-bold uppercase text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                                    {item.format}
+                                  </span>
+                                  <span className={`rounded-md border px-2 py-0.5 text-[11px] font-bold ${badgeClasses}`}>
+                                    {sync.label}
+                                  </span>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600 tabular-nums dark:text-slate-400">
+                                  <span>Arquivo: {item.fileName}</span>
+                                  <span>Equipamento: {equipmentLabel}</span>
+                                  <span>
+                                    Tamanho:{' '}
+                                    {item.sizeBytes && item.sizeBytes > 0
+                                      ? formatBytesCompact(item.sizeBytes)
+                                      : 'Remoto'}
+                                  </span>
+                                  {item.updatedAt && (
+                                    <span>Atualizado: {formatDatePtBr(item.updatedAt)}</span>
+                                  )}
+                                </div>
+                                {item.description && (
+                                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                                    {item.description}
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-200/80 pt-3 dark:border-slate-800">
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => {
+                                  setPreviewLocalBuffer(null);
+                                  setPreviewRemoteItem(item);
+                                }}
+                                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                              >
+                                <Eye className="h-4 w-4 text-amber-500" />
+                                VISUALIZAR
+                              </button>
+
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleDownloadRemoteModelOnly(item)}
+                                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                              >
+                                <Download className="h-4 w-4 text-sky-500" />
+                                BAIXAR
+                              </button>
+
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleRequestInstallRemoteModel(item)}
+                                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg bg-amber-500 px-4 text-xs font-extrabold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
+                              >
+                                {isBusy ? (
+                                  <Loader2 className="h-4 w-4 animate-spin" />
+                                ) : (
+                                  <CheckCircle2 className="h-4 w-4" />
+                                )}
+                                {sync.badge === 'update_available'
+                                  ? 'ATUALIZAR NO APLICATIVO'
+                                  : 'INSTALAR NO APLICATIVO'}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
+              )}
             </div>
           )}
 
@@ -762,6 +1242,12 @@ export const Model3DManagerModal: React.FC<Model3DManagerModalProps> = ({
                     onClick={() => {
                       if (duplicateConflict.source === 'device') {
                         void handleInstallStagedDeviceFile(true);
+                      } else if (duplicateConflict.source === 'remote' && duplicateConflict.remoteItem) {
+                        void executeInstallRemoteModel({
+                          item: duplicateConflict.remoteItem,
+                          mode: 'replace_active',
+                          replaceDuplicate: true,
+                        });
                       } else if (duplicateConflict.driveFile) {
                         void handleImportDriveFile(
                           duplicateConflict.driveFile,
@@ -1410,6 +1896,97 @@ export const Model3DManagerModal: React.FC<Model3DManagerModalProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Confirm Replace/Install over active model */}
+      {confirmOverwriteRemote && (
+        <div
+          className="fixed inset-0 z-[135] flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm"
+          role="alertdialog"
+          aria-modal="true"
+          aria-label="Confirmar instalação de modelo 3D"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-amber-500/40 bg-white p-5 text-slate-900 shadow-2xl dark:border-amber-500/40 dark:bg-slate-950 dark:text-slate-100">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400">
+                <RefreshCw className="h-5 w-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-extrabold">
+                  Instalar "{confirmOverwriteRemote.item.name}"
+                </h3>
+                <p className="mt-2 text-xs leading-relaxed text-slate-700 dark:text-slate-300">
+                  Este equipamento já possui um modelo 3D ativo. Deseja substituir o modelo em exibição ou apenas adicioná-lo à sua biblioteca local offline? Todos os manuais, vídeos, PDFs, links e especificações serão preservados.
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-5 flex flex-col gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  void executeInstallRemoteModel({
+                    item: confirmOverwriteRemote.item,
+                    mode: 'set_default',
+                    preloadedBuffer: confirmOverwriteRemote.preloadedBuffer,
+                  })
+                }
+                className="min-h-[44px] w-full rounded-xl bg-amber-500 px-4 text-xs font-extrabold text-slate-950 hover:bg-amber-400"
+              >
+                Substituir Modelo Ativo (Definir como Padrão)
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void executeInstallRemoteModel({
+                    item: confirmOverwriteRemote.item,
+                    mode: 'add',
+                    preloadedBuffer: confirmOverwriteRemote.preloadedBuffer,
+                  })
+                }
+                className="min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-4 text-xs font-bold text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+              >
+                Adicionar ao Armazenamento Local (Manter atual ativo)
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmOverwriteRemote(null)}
+                className="min-h-[42px] w-full rounded-xl text-xs font-semibold text-slate-500 hover:text-slate-700 dark:text-slate-400"
+              >
+                Cancelar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Pre-install 3D Preview Modal */}
+      {previewRemoteItem && (
+        <Model3DPreviewModal
+          isOpen={Boolean(previewRemoteItem)}
+          title={previewRemoteItem.name}
+          fileName={previewRemoteItem.fileName}
+          subtitle={`${equipmentLabel} • ${
+            previewRemoteItem.sizeBytes
+              ? formatBytesCompact(previewRemoteItem.sizeBytes)
+              : 'Arquivo 3D Remoto'
+          }`}
+          remoteItem={previewRemoteItem}
+          appSlugOrId={appSlugOrId || appId}
+          initialBuffer={previewLocalBuffer}
+          onDownloadFile={(buf, fname) => triggerBufferFileDownload(buf, fname)}
+          onInstall={(buf) => {
+            const target = previewRemoteItem;
+            setPreviewRemoteItem(null);
+            if (target) {
+              handleRequestInstallRemoteModel(target, buf);
+            }
+          }}
+          onClose={() => {
+            setPreviewRemoteItem(null);
+            setPreviewLocalBuffer(null);
+          }}
+        />
       )}
     </div>
   );

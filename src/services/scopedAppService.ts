@@ -3,14 +3,18 @@ import {
   AppAccessLogEntry,
   AppAccessMode,
   AppExternalLinkItem,
+  AppModel3DLibraryConfig,
   AppModuleSectionId,
   EquipmentModel,
   EquipmentPublicationFieldKey,
   EquipmentPublicationSections,
   EquipmentSpecFieldKey,
   IsolatedAppBundle,
+  Model3DLibraryConnectionStatus,
+  Model3DLibrarySourceType,
   PublicationStatus,
   PublicVisitorAppSummary,
+  RemoteModel3DItem,
   ScopedAppPackage,
   ScopedAppType,
   ScopedEquipmentDataSelection,
@@ -330,6 +334,19 @@ export function normalizeScopedApp(pkg: Partial<ScopedAppPackage> & { id: string
         ? pkg.enabledSections
         : deriveAppModuleSectionsFromPublication(normalizedSections),
     externalLinks: Array.isArray(pkg.externalLinks) ? pkg.externalLinks : [],
+    model3DLibraryConfig: pkg.model3DLibraryConfig
+      ? {
+          libraryName: pkg.model3DLibraryConfig.libraryName || `Biblioteca 3D · ${targetLabel}`,
+          equipmentId: pkg.model3DLibraryConfig.equipmentId || pkg.targetId || '',
+          sourceUrl: pkg.model3DLibraryConfig.sourceUrl || '',
+          sourceType: pkg.model3DLibraryConfig.sourceType || 'auto',
+          description: pkg.model3DLibraryConfig.description,
+          connectionStatus: pkg.model3DLibraryConfig.connectionStatus || 'untested',
+          lastSyncAt: pkg.model3DLibraryConfig.lastSyncAt,
+          lastSyncCount: pkg.model3DLibraryConfig.lastSyncCount,
+          lastError: pkg.model3DLibraryConfig.lastError,
+        }
+      : undefined,
     version: typeof pkg.version === 'number' && pkg.version > 0 ? pkg.version : 1,
     publishedVersion: typeof pkg.publishedVersion === 'number' ? pkg.publishedVersion : undefined,
     publishedAt: pkg.publishedAt,
@@ -894,6 +911,7 @@ export async function createScopedAppPackage(input: {
   allowedUserIds?: string[];
   enabledSections?: AppModuleSectionId[];
   externalLinks?: AppExternalLinkItem[];
+  model3DLibraryConfig?: AppModel3DLibraryConfig;
   version?: number;
   published?: boolean;
   publicationStatus?: PublicationStatus;
@@ -958,6 +976,12 @@ export async function createScopedAppPackage(input: {
         ? input.enabledSections
         : deriveAppModuleSectionsFromPublication(normalizedPubSections),
     externalLinks: input.externalLinks || [],
+    model3DLibraryConfig: input.model3DLibraryConfig
+      ? {
+          ...input.model3DLibraryConfig,
+          equipmentId: input.model3DLibraryConfig.equipmentId || input.targetId,
+        }
+      : undefined,
     version: typeof input.version === 'number' && input.version > 0 ? input.version : 1,
     published: isPub,
     publicationStatus: input.publicationStatus || (isPub ? 'published' : 'draft'),
@@ -1077,11 +1101,33 @@ export async function mutateAppPublicationStatus(
   appId: string,
   action: 'publish' | 'unpublish' | 'reactivate' | 'revoke'
 ): Promise<ScopedAppPackage> {
-  const res = await fetch(`/api/apps/${encodeURIComponent(appId)}/${action}`, {
-    method: 'POST',
-    credentials: 'include',
-    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
-  });
+  const sendMutation = async () =>
+    fetch(`/api/apps/${encodeURIComponent(appId)}/${action}`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+    });
+
+  let res = await sendMutation();
+
+  // If the server restarted or app only existed in localStorage, sync it once and retry
+  if (res.status === 404) {
+    const localMatch = loadScopedAppsLocal().find(
+      (a) => a.id === appId || a.slug === appId
+    );
+    if (localMatch) {
+      try {
+        await persistAppToServer(
+          localMatch,
+          action === 'publish' || action === 'reactivate' ? 'publish' : 'draft'
+        );
+        res = await sendMutation();
+      } catch {
+        // Proceed to parse original/latest response cleanly
+      }
+    }
+  }
+
   const data = await parseJsonResponseSafe<{ ok?: boolean; app?: ScopedAppPackage; error?: string }>(
     res,
     'Erro ao alterar estado de publicação do aplicativo.'
@@ -1421,4 +1467,70 @@ export async function recordAppAccessOnServer(params: {
     // ignore offline error
   }
   return entry;
+}
+
+export async function testApp3DLibraryUrl(params: {
+  sourceUrl: string;
+  sourceType?: Model3DLibrarySourceType;
+  equipmentId?: string;
+}): Promise<{
+  ok: boolean;
+  sourceType: Exclude<Model3DLibrarySourceType, 'auto'>;
+  connectionStatus: Model3DLibraryConnectionStatus;
+  models: RemoteModel3DItem[];
+  checkedAt: string;
+  errorCode?: string;
+  error?: string;
+}> {
+  const res = await fetch('/api/models3d/remote-test', {
+    method: 'POST',
+    credentials: 'include',
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(params),
+  });
+  const data = await parseJsonResponseSafe<{
+    ok?: boolean;
+    sourceType?: Exclude<Model3DLibrarySourceType, 'auto'>;
+    connectionStatus?: Model3DLibraryConnectionStatus;
+    models?: RemoteModel3DItem[];
+    checkedAt?: string;
+    errorCode?: string;
+    error?: string;
+  }>(res, 'Falha ao testar URL da biblioteca 3D.');
+  return {
+    ok: Boolean(res.ok && data.ok),
+    sourceType: data.sourceType || 'json_manifest',
+    connectionStatus: data.connectionStatus || (res.ok ? 'connected' : 'error'),
+    models: Array.isArray(data.models) ? data.models : [],
+    checkedAt: data.checkedAt || new Date().toISOString(),
+    errorCode: data.errorCode,
+    error: data.error || (!res.ok ? `Erro HTTP ${res.status} ao testar biblioteca 3D.` : undefined),
+  };
+}
+
+export async function saveAppModel3DLibraryConfig(
+  appId: string,
+  config: AppModel3DLibraryConfig
+): Promise<ScopedAppPackage> {
+  const res = await fetch(`/api/apps/${encodeURIComponent(appId)}/model-library`, {
+    method: 'PATCH',
+    credentials: 'include',
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ model3DLibraryConfig: config }),
+  });
+  const data = await parseJsonResponseSafe<{
+    ok?: boolean;
+    app?: ScopedAppPackage;
+    error?: string;
+  }>(res, 'Erro ao salvar URL da biblioteca 3D no servidor.');
+  if (!res.ok || !data.app) {
+    throw new Error(data.error || `Falha ao salvar URL 3D (HTTP ${res.status}).`);
+  }
+  const normalized = normalizeScopedApp(data.app);
+  const localApps = loadScopedAppsLocal();
+  const nextLocal = localApps.some((a) => a.id === normalized.id)
+    ? localApps.map((a) => (a.id === normalized.id ? normalized : a))
+    : [normalized, ...localApps];
+  saveScopedAppsLocal(nextLocal);
+  return normalized;
 }

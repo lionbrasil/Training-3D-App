@@ -40,6 +40,12 @@ import {
   buildEquipmentAndroidApkProject,
   sanitizeModelFileToken,
 } from './server/services/apk/apkPackageBuilder';
+import {
+  fetchValidatedRemoteBinaryStream,
+  listRemoteModels3DFromSource,
+  sanitizeModel3DLibraryConfig,
+  validateRemote3DSourceUrl,
+} from './server/services/remote3d/remote3dConnector';
 
 const PORT = Number(process.env.PORT) || 3000;
 function getDataDir(): string {
@@ -1262,6 +1268,12 @@ function buildIsolatedBundleFromDraft(
     return filteredContents.some((c) => String(c.categoryId || '') === String(cat.id || ''));
   });
 
+  const resolvedModel3DLibraryConfig = sanitizeModel3DLibraryConfig(
+    appRec.model3DLibraryConfig,
+    appTargetId,
+    `Biblioteca 3D · ${String(appRec.shortName || appRec.appName || appTargetId || 'Equipamento')}`
+  );
+
   const baseSanitized = sanitizeAppForClient({
     ...appRec,
     publicationCode:
@@ -1275,6 +1287,7 @@ function buildIsolatedBundleFromDraft(
         ? appRec.externalLinks
         : []
       : [],
+    model3DLibraryConfig: resolvedModel3DLibraryConfig,
     bannerImageUrl: pubSections.mainImage ? appRec.bannerImageUrl : '',
   });
 
@@ -1326,6 +1339,7 @@ function buildPublishedSnapshot(
     allowedAttachmentIds: Array.isArray(appRec.allowedAttachmentIds) ? appRec.allowedAttachmentIds : [],
     selectedGalleryIds: Array.isArray(appRec.selectedGalleryIds) ? appRec.selectedGalleryIds : [],
     externalLinks: built.app.externalLinks || [],
+    model3DLibraryConfig: built.app.model3DLibraryConfig,
     enabledSections: built.app.enabledSections || [],
     equipment: built.equipment,
     categories: built.categories,
@@ -2018,6 +2032,10 @@ export function createApiApp(): express.Express {
           allowedAttachmentIds: snapshot.allowedAttachmentIds ?? appRec.allowedAttachmentIds,
           selectedGalleryIds: snapshot.selectedGalleryIds ?? appRec.selectedGalleryIds,
           externalLinks: snapshot.externalLinks ?? appRec.externalLinks,
+          model3DLibraryConfig: sanitizeModel3DLibraryConfig(
+            snapshot.model3DLibraryConfig ?? appRec.model3DLibraryConfig,
+            appTargetId
+          ),
           enabledSections: snapshot.enabledSections ?? appRec.enabledSections,
           publishedVersion: snapshot.version ?? appRec.publishedVersion,
           publishedAt: snapshot.publishedAt ?? appRec.publishedAt,
@@ -2695,6 +2713,11 @@ export function createApiApp(): express.Express {
             ? incoming.enabledSections.filter((s): s is string => typeof s === 'string').slice(0, 20)
             : derivedEnabled,
         externalLinks: sanitizedLinks,
+        model3DLibraryConfig: sanitizeModel3DLibraryConfig(
+          incoming.model3DLibraryConfig ?? existing?.model3DLibraryConfig,
+          resolvedTargetId,
+          `Biblioteca 3D · ${resolvedTargetLabel}`
+        ),
         version: draftVersion,
         accessMode,
         allowedRoles: ['admin', 'instructor', 'user', 'student', 'visitor'],
@@ -2757,8 +2780,12 @@ export function createApiApp(): express.Express {
 
       writeStore(store);
 
-      if (githubStorageService.isConfigured()) {
-        githubStorageService.syncStore(store, String(record.createdBy || 'App Builder')).catch(() => {});
+      try {
+        if (githubStorageService.isConfigured()) {
+          githubStorageService.syncStore(store, String(record.createdBy || 'App Builder')).catch(() => {});
+        }
+      } catch {
+        // Non-blocking GitHub sync
       }
 
       res.json({ ok: true, app: sanitizeAppForClient(record) });
@@ -2849,8 +2876,12 @@ export function createApiApp(): express.Express {
       store.apps[idx] = updated;
       writeStore(store);
 
-      if (githubStorageService.isConfigured()) {
-        githubStorageService.syncStore(store, `Publicação (${action}): ${String(updated.appName || id)}`).catch(() => {});
+      try {
+        if (githubStorageService.isConfigured()) {
+          githubStorageService.syncStore(store, `Publicação (${action}): ${String(updated.appName || id)}`).catch(() => {});
+        }
+      } catch {
+        // Non-blocking GitHub sync
       }
 
       res.json({ ok: true, app: sanitizeAppForClient(updated) });
@@ -3055,6 +3086,10 @@ export function createApiApp(): express.Express {
           publicationSections: snapshot.publicationSections ?? appRec.publicationSections,
           sectionOrder: snapshot.sectionOrder ?? appRec.sectionOrder,
           externalLinks: snapshot.externalLinks ?? appRec.externalLinks,
+          model3DLibraryConfig: sanitizeModel3DLibraryConfig(
+            snapshot.model3DLibraryConfig ?? appRec.model3DLibraryConfig,
+            String(appRec.targetId || '')
+          ),
           publishedVersion: snapshot.version ?? appRec.publishedVersion,
           publishedSnapshot: undefined,
         });
@@ -3449,12 +3484,16 @@ export function createApiApp(): express.Express {
   const ALLOWED_GH_COLLECTIONS = new Set<string>(['equipment', 'contents', 'categories', 'apps', 'auditLogs']);
 
   app.get('/api/github/status', requireAdminOnly, (_req, res) => {
-    const status = githubStorageService.getStatus();
-    const localBackups = listLocalBackupSnapshots();
-    res.json({
-      ...status,
-      localBackupCount: localBackups.length,
-    });
+    try {
+      const status = githubStorageService.getStatus();
+      const localBackups = listLocalBackupSnapshots();
+      res.json({
+        ...status,
+        localBackupCount: localBackups.length,
+      });
+    } catch (err) {
+      handleGitHubRouteError(res, err);
+    }
   });
 
   app.post('/api/github/health', requireAdminOnly, async (_req, res) => {
@@ -4308,6 +4347,362 @@ export function createApiApp(): express.Express {
       });
     }
   });
+
+  // ============================================================================
+  // PER-APP REMOTE 3D MODEL LIBRARY TEST, SAVE, LIST & STREAM PROXY ROUTES
+  // ============================================================================
+  const findAppRecordBySlugOrId = (store: StoreData, keyRaw: string) => {
+    const key = String(keyRaw || '').trim().toLowerCase();
+    if (!key) return undefined;
+    return store.apps.find(
+      (a) => String(a.id || '').toLowerCase() === key || String(a.slug || '').toLowerCase() === key
+    );
+  };
+
+  app.post('/api/models3d/remote-test', requireCentralAccess, async (req, res) => {
+    try {
+      const body = stripDangerousKeys(req.body || {}) as Record<string, unknown>;
+      const sourceUrl = typeof body.sourceUrl === 'string' ? body.sourceUrl.trim() : '';
+      const sourceType =
+        typeof body.sourceType === 'string'
+          ? (body.sourceType.trim() as 'auto' | 'google_drive' | 'json_manifest' | 'github' | 'direct_glb')
+          : 'auto';
+      const equipmentId = typeof body.equipmentId === 'string' ? body.equipmentId.trim() : undefined;
+
+      const result = await listRemoteModels3DFromSource({
+        sourceUrl,
+        sourceType,
+        equipmentId,
+      });
+      res.status(result.ok ? 200 : result.connectionStatus === 'auth_required' ? 200 : 400).json(result);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        connectionStatus: 'error',
+        models: [],
+        checkedAt: new Date().toISOString(),
+        error: err instanceof Error ? err.message : 'Erro ao testar URL da biblioteca 3D.',
+      });
+    }
+  });
+
+  app.patch('/api/apps/:id/model-library', requireCentralAccess, async (req: AuthenticatedRequest, res) => {
+    try {
+      const appKey = String(req.params.id || '').trim();
+      const store = ensureStore();
+      const idx = store.apps.findIndex(
+        (a) =>
+          String(a.id || '').toLowerCase() === appKey.toLowerCase() ||
+          String(a.slug || '').toLowerCase() === appKey.toLowerCase()
+      );
+      if (idx < 0) {
+        res.status(404).json({ error: 'Aplicativo individual não encontrado.' });
+        return;
+      }
+
+      const existing = store.apps[idx];
+      const user = req.authUser!;
+      if (user.role !== 'admin') {
+        const perms = getInstructorScope(user);
+        if (!perms.canGenerateApps || String(existing.ownerId || '') !== user.id) {
+          res.status(403).json({ error: 'Apenas administrador ou instrutor autorizado pode configurar a URL 3D deste aplicativo.' });
+          return;
+        }
+      }
+
+      const body = stripDangerousKeys(req.body || {}) as Record<string, unknown>;
+      const boundEquipmentId = String(existing.targetId || '');
+      const candidateConfig = body.model3DLibraryConfig ?? body;
+      const sanitized = sanitizeModel3DLibraryConfig(
+        candidateConfig,
+        boundEquipmentId,
+        `Biblioteca 3D · ${String(existing.shortName || existing.appName || boundEquipmentId)}`
+      );
+
+      if (!sanitized) {
+        res.status(400).json({ error: 'Configuração de biblioteca 3D inválida.' });
+        return;
+      }
+
+      if (sanitized.sourceUrl) {
+        const urlCheck = await validateRemote3DSourceUrl(sanitized.sourceUrl);
+        if (!urlCheck.valid) {
+          res.status(400).json({ error: urlCheck.error || 'URL de origem inválida ou bloqueada.' });
+          return;
+        }
+      }
+
+      const now = new Date().toISOString();
+      const updatedSnapshot =
+        existing.publishedSnapshot && typeof existing.publishedSnapshot === 'object'
+          ? {
+              ...(existing.publishedSnapshot as Record<string, unknown>),
+              model3DLibraryConfig: sanitized,
+            }
+          : existing.publishedSnapshot;
+
+      const updated: Record<string, unknown> = {
+        ...existing,
+        model3DLibraryConfig: sanitized,
+        publishedSnapshot: updatedSnapshot,
+        updatedAt: now,
+        lastEditedAt: now,
+      };
+      store.apps[idx] = updated;
+      writeStore(store);
+
+      if (githubStorageService.isConfigured()) {
+        githubStorageService
+          .syncStore({ ...store, usersSummary: getSafeUsersSummaryForGitHub() }, 'URL Biblioteca 3D por Aplicativo')
+          .catch(() => {});
+      }
+
+      res.json({ ok: true, app: sanitizeAppForClient(updated), model3DLibraryConfig: sanitized });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Erro ao salvar URL da biblioteca 3D do aplicativo.',
+      });
+    }
+  });
+
+  app.post('/api/models3d/remote-list', async (req, res) => {
+    try {
+      const centralUser = resolveRequestUser(req);
+      const isCentral =
+        Boolean(centralUser) && (centralUser!.role === 'admin' || centralUser!.role === 'instructor');
+
+      const body = stripDangerousKeys(req.body || {}) as Record<string, unknown>;
+      const appSlugOrId = typeof body.appSlugOrId === 'string' ? body.appSlugOrId.trim() : '';
+      const store = ensureStore();
+
+      let targetSourceUrl = typeof body.sourceUrl === 'string' ? body.sourceUrl.trim() : '';
+      let targetSourceType =
+        typeof body.sourceType === 'string'
+          ? (body.sourceType.trim() as 'auto' | 'google_drive' | 'json_manifest' | 'github' | 'direct_glb')
+          : 'auto';
+      let targetEquipmentId = typeof body.equipmentId === 'string' ? body.equipmentId.trim() : undefined;
+
+      if (appSlugOrId) {
+        const appRec = findAppRecordBySlugOrId(store, appSlugOrId);
+        if (!appRec) {
+          res.status(404).json({ ok: false, models: [], error: 'Aplicativo individual não encontrado.' });
+          return;
+        }
+        if (!isCentral && !isAppLive(appRec)) {
+          res.status(403).json({ ok: false, models: [], error: 'Aplicativo não publicado ou expirado.' });
+          return;
+        }
+        const snap =
+          appRec.publishedSnapshot && typeof appRec.publishedSnapshot === 'object'
+            ? (appRec.publishedSnapshot as Record<string, unknown>)
+            : null;
+        const appLibCfg = sanitizeModel3DLibraryConfig(
+          snap?.model3DLibraryConfig ?? appRec.model3DLibraryConfig,
+          String(appRec.targetId || '')
+        );
+        if (!isCentral || !targetSourceUrl) {
+          targetSourceUrl = appLibCfg?.sourceUrl || '';
+          targetSourceType = appLibCfg?.sourceType || 'auto';
+          targetEquipmentId = String(appRec.targetId || '');
+        }
+      } else if (!isCentral) {
+        res.status(401).json({
+          ok: false,
+          models: [],
+          error: 'Identificador do aplicativo ou sessão administrativa necessário para consultar biblioteca 3D.',
+        });
+        return;
+      }
+
+      if (!targetSourceUrl) {
+        res.json({
+          ok: true,
+          sourceType: 'json_manifest',
+          connectionStatus: 'untested',
+          models: [],
+          checkedAt: new Date().toISOString(),
+        });
+        return;
+      }
+
+      const result = await listRemoteModels3DFromSource({
+        sourceUrl: targetSourceUrl,
+        sourceType: targetSourceType,
+        equipmentId: targetEquipmentId,
+      });
+
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        connectionStatus: 'error',
+        models: [],
+        checkedAt: new Date().toISOString(),
+        error: err instanceof Error ? err.message : 'Erro ao listar modelos 3D remotos.',
+      });
+    }
+  });
+
+  const handleRemote3DProxy = async (req: express.Request, res: express.Response) => {
+    try {
+      const centralUser = resolveRequestUser(req);
+      const isCentral =
+        Boolean(centralUser) && (centralUser!.role === 'admin' || centralUser!.role === 'instructor');
+
+      const body =
+        req.method === 'POST' && req.body && typeof req.body === 'object'
+          ? stripDangerousKeys(req.body as Record<string, unknown>)
+          : {};
+      const downloadUrl =
+        typeof body.url === 'string'
+          ? body.url.trim()
+          : typeof req.query.url === 'string'
+          ? req.query.url.trim()
+          : '';
+      const appSlugOrId =
+        typeof body.appSlugOrId === 'string'
+          ? body.appSlugOrId.trim()
+          : typeof req.query.appSlugOrId === 'string'
+          ? req.query.appSlugOrId.trim()
+          : '';
+
+      if (!downloadUrl) {
+        res.status(400).json({ error: 'Parâmetro url ausente.' });
+        return;
+      }
+
+      if (!isCentral) {
+        if (!appSlugOrId) {
+          res.status(401).json({ error: 'Identificador do aplicativo obrigatório para download remoto.' });
+          return;
+        }
+        const store = ensureStore();
+        const appRec = findAppRecordBySlugOrId(store, appSlugOrId);
+        if (!appRec || !isAppLive(appRec)) {
+          res.status(403).json({ error: 'Aplicativo não publicado ou indisponível.' });
+          return;
+        }
+        const snap =
+          appRec.publishedSnapshot && typeof appRec.publishedSnapshot === 'object'
+            ? (appRec.publishedSnapshot as Record<string, unknown>)
+            : null;
+        const appLibCfg = sanitizeModel3DLibraryConfig(
+          snap?.model3DLibraryConfig ?? appRec.model3DLibraryConfig,
+          String(appRec.targetId || '')
+        );
+        if (!appLibCfg?.sourceUrl) {
+          res.status(403).json({ error: 'Este aplicativo não possui biblioteca 3D remota configurada.' });
+          return;
+        }
+
+        // Strict isolation: verify the requested file belongs to this app's configured sourceUrl
+        const configuredCheck = await validateRemote3DSourceUrl(appLibCfg.sourceUrl);
+        const requestedCheck = await validateRemote3DSourceUrl(downloadUrl);
+        if (!configuredCheck.valid || !requestedCheck.valid || !configuredCheck.parsed || !requestedCheck.parsed) {
+          res.status(400).json({ error: requestedCheck.error || 'URL remota inválida.' });
+          return;
+        }
+
+        const sameExactUrl = downloadUrl === appLibCfg.sourceUrl;
+        const sameOrigin = configuredCheck.parsed.origin === requestedCheck.parsed.origin;
+        const isListedInAppCatalog = async (): Promise<boolean> => {
+          const listing = await listRemoteModels3DFromSource({
+            sourceUrl: appLibCfg.sourceUrl,
+            sourceType: appLibCfg.sourceType,
+            equipmentId: String(appRec.targetId || ''),
+          });
+          return listing.models.some((m) => m.downloadUrl === downloadUrl);
+        };
+
+        if (!sameExactUrl && !sameOrigin) {
+          const listed = await isListedInAppCatalog();
+          if (!listed) {
+            res.status(403).json({
+              error: 'Acesso bloqueado: o arquivo solicitado não pertence à biblioteca 3D configurada para este equipamento.',
+            });
+            return;
+          }
+        }
+      }
+
+      const maxBytes = 100 * 1024 * 1024;
+      const upstream = await fetchValidatedRemoteBinaryStream({
+        downloadUrl,
+        maxBytes,
+      });
+
+      if (!upstream.ok || !upstream.response) {
+        res.status(upstream.status || 400).json({ error: upstream.error || 'Falha ao obter arquivo 3D remoto.' });
+        return;
+      }
+
+      res.setHeader('Content-Type', upstream.contentType || 'model/gltf-binary');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'no-store');
+      if (upstream.contentLength) {
+        res.setHeader('Content-Length', String(upstream.contentLength));
+      }
+
+      const reader = upstream.response.body?.getReader();
+      if (!reader) {
+        const buf = Buffer.from(await upstream.response.arrayBuffer());
+        if (buf.byteLength > maxBytes) {
+          res.status(413).json({ error: 'Arquivo 3D excede limite de 100 MB.' });
+          return;
+        }
+        res.send(buf);
+        return;
+      }
+
+      let totalRead = 0;
+      let aborted = false;
+      req.on('close', () => {
+        aborted = true;
+        reader.cancel().catch(() => {});
+      });
+
+      try {
+        while (!aborted) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          totalRead += value.byteLength;
+          if (totalRead > maxBytes) {
+            reader.cancel().catch(() => {});
+            if (!res.headersSent) {
+              res.status(413).json({ error: 'Arquivo 3D excede o limite de 100 MB.' });
+            } else {
+              res.destroy();
+            }
+            return;
+          }
+          if (!res.write(Buffer.from(value))) {
+            await new Promise<void>((resolve) => res.once('drain', resolve));
+          }
+        }
+        if (!aborted && !res.writableEnded) {
+          res.end();
+        }
+      } catch (streamErr) {
+        if (!res.headersSent) {
+          res.status(502).json({
+            error: streamErr instanceof Error ? streamErr.message : 'Erro durante transferência do arquivo 3D.',
+          });
+        } else if (!res.writableEnded) {
+          res.destroy();
+        }
+      }
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Erro interno ao transferir arquivo 3D remoto.',
+        });
+      }
+    }
+  };
+
+  app.get('/api/models3d/remote-proxy', handleRemote3DProxy);
+  app.post('/api/models3d/remote-proxy', handleRemote3DProxy);
 
   return app;
 }

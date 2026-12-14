@@ -35,6 +35,7 @@ export interface DetectedComponentInfo {
   name: string;
   defaultSpec: string;
   worldCenter: [number, number, number];
+  nodeName?: string;
 }
 
 interface ComponentInspectionDrawerProps {

@@ -360,6 +360,70 @@ export function computeLibraryCounts(store: {
   };
 }
 
+function stripEnvQuotes(val: unknown): string {
+  const s = String(val ?? '').trim();
+  if (
+    (s.startsWith('"') && s.endsWith('"')) ||
+    (s.startsWith("'") && s.endsWith("'"))
+  ) {
+    return s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+export function normalizeGitHubSegmentInputs(
+  rawOwner: unknown,
+  rawRepo: unknown,
+  rawBranch?: unknown
+): { owner: string; repo: string; branch: string } {
+  let owner = stripEnvQuotes(rawOwner);
+  let repo = stripEnvQuotes(rawRepo);
+  const branch = stripEnvQuotes(rawBranch) || 'main';
+
+  const extractFromUrlOrPath = (input: string): { owner?: string; repo?: string } | null => {
+    const clean = input.replace(/\.git$/i, '').replace(/\/+$/, '').trim();
+    if (!clean) return null;
+    if (/^(https?:\/\/)?(www\.)?github\.com\//i.test(clean)) {
+      const normalizedUrl = /^https?:\/\//i.test(clean) ? clean : `https://${clean}`;
+      try {
+        const parsed = new URL(normalizedUrl);
+        const parts = parsed.pathname.split('/').filter(Boolean);
+        if (parts.length >= 2) return { owner: parts[0], repo: parts[1] };
+        if (parts.length === 1) return { owner: parts[0] };
+      } catch {
+        return null;
+      }
+    }
+    if (clean.includes('/')) {
+      const parts = clean.split('/').filter(Boolean);
+      if (parts.length === 2) return { owner: parts[0], repo: parts[1] };
+    }
+    return null;
+  };
+
+  const ownerFromUrl = extractFromUrlOrPath(owner);
+  if (ownerFromUrl?.owner) {
+    owner = ownerFromUrl.owner;
+    if (!repo && ownerFromUrl.repo) {
+      repo = ownerFromUrl.repo;
+    }
+  }
+  if (owner.startsWith('@')) {
+    owner = owner.slice(1).trim();
+  }
+
+  const repoFromUrl = extractFromUrlOrPath(repo);
+  if (repoFromUrl?.repo) {
+    repo = repoFromUrl.repo;
+    if (!owner && repoFromUrl.owner) {
+      owner = repoFromUrl.owner;
+    }
+  }
+  repo = repo.replace(/\.git$/i, '').trim();
+
+  return { owner, repo, branch };
+}
+
 export function readGitHubConfigFromEnv(
   env: NodeJS.ProcessEnv = process.env
 ): {
@@ -369,15 +433,20 @@ export function readGitHubConfigFromEnv(
   repo: string;
   branch: string;
 } {
-  const token = String(env.GITHUB_TOKEN || '').trim();
-  const owner = String(env.GITHUB_OWNER || '').trim();
-  const repo = String(env.GITHUB_REPO || '').trim();
-  const branch = String(env.GITHUB_BRANCH || 'main').trim() || 'main';
+  const token = stripEnvQuotes(env.GITHUB_TOKEN);
+  const normalized = normalizeGitHubSegmentInputs(
+    env.GITHUB_OWNER,
+    env.GITHUB_REPO,
+    env.GITHUB_BRANCH
+  );
+  const owner = normalized.owner;
+  const repo = normalized.repo;
+  const branch = normalized.branch;
 
   const missingEnvVars: string[] = [];
   if (!token || token === 'MY_GITHUB_TOKEN') missingEnvVars.push('GITHUB_TOKEN');
-  if (!owner) missingEnvVars.push('GITHUB_OWNER');
-  if (!repo) missingEnvVars.push('GITHUB_REPO');
+  if (!owner || owner === 'MY_GITHUB_OWNER') missingEnvVars.push('GITHUB_OWNER');
+  if (!repo || repo === 'MY_GITHUB_REPO') missingEnvVars.push('GITHUB_REPO');
 
   if (missingEnvVars.length > 0) {
     return {
@@ -415,16 +484,41 @@ export class GitHubStorageService {
     owner: string;
     repo: string;
     branch: string;
+    configError?: string;
   } {
     if (this.customConfig) {
-      const client = new GitHubApiClient(this.customConfig);
-      return {
-        client,
-        missingEnvVars: [],
-        owner: this.customConfig.owner,
-        repo: this.customConfig.repo,
-        branch: this.customConfig.branch || 'main',
-      };
+      try {
+        const normalized = normalizeGitHubSegmentInputs(
+          this.customConfig.owner,
+          this.customConfig.repo,
+          this.customConfig.branch
+        );
+        const client = new GitHubApiClient({
+          token: this.customConfig.token,
+          owner: normalized.owner,
+          repo: normalized.repo,
+          branch: normalized.branch,
+        });
+        return {
+          client,
+          missingEnvVars: [],
+          owner: normalized.owner,
+          repo: normalized.repo,
+          branch: normalized.branch,
+        };
+      } catch (err) {
+        return {
+          client: null,
+          missingEnvVars: [],
+          owner: this.customConfig.owner,
+          repo: this.customConfig.repo,
+          branch: this.customConfig.branch || 'main',
+          configError:
+            err instanceof Error
+              ? err.message
+              : 'Configuração inválida para integração GitHub.',
+        };
+      }
     }
 
     const envRes = readGitHubConfigFromEnv(process.env);
@@ -438,18 +532,39 @@ export class GitHubStorageService {
       };
     }
 
-    return {
-      client: new GitHubApiClient(envRes.config),
-      missingEnvVars: [],
-      owner: envRes.owner,
-      repo: envRes.repo,
-      branch: envRes.branch,
-    };
+    try {
+      return {
+        client: new GitHubApiClient(envRes.config),
+        missingEnvVars: [],
+        owner: envRes.owner,
+        repo: envRes.repo,
+        branch: envRes.branch,
+      };
+    } catch (err) {
+      return {
+        client: null,
+        missingEnvVars: [],
+        owner: envRes.owner,
+        repo: envRes.repo,
+        branch: envRes.branch,
+        configError:
+          err instanceof Error
+            ? err.message
+            : 'Configuração inválida para variáveis GitHub.',
+      };
+    }
   }
 
   private requireClient(): GitHubApiClient {
     const resolved = this.resolveEnvAndClient();
     if (!resolved.client) {
+      if (resolved.configError) {
+        throw new GitHubStorageError(resolved.configError, {
+          status: 400,
+          code: 'INVALID_GITHUB_CONFIG',
+          retryable: false,
+        });
+      }
       throw new GitHubStorageError(
         `Integração com GitHub não configurada. Variáveis ausentes em Settings > Secrets: ${resolved.missingEnvVars.join(', ')}.`,
         { status: 400, code: 'GITHUB_NOT_CONFIGURED', retryable: false }
@@ -463,7 +578,8 @@ export class GitHubStorageService {
   }
 
   public getStatus(): GitHubConfigStatus {
-    const { client, missingEnvVars, owner, repo, branch } = this.resolveEnvAndClient();
+    const { client, missingEnvVars, owner, repo, branch, configError } =
+      this.resolveEnvAndClient();
     return {
       configured: client !== null,
       missingEnvVars,
@@ -473,7 +589,7 @@ export class GitHubStorageService {
       repositoryUrl: owner && repo ? `https://github.com/${owner}/${repo}` : null,
       lastSyncedAt: this.lastSyncedAt,
       lastCommitSha: this.lastCommitSha,
-      lastError: this.lastError,
+      lastError: configError || this.lastError,
     };
   }
 
@@ -558,7 +674,7 @@ export class GitHubStorageService {
 
   public async healthCheck(): Promise<GitHubHealthResult> {
     const startedAt = Date.now();
-    const { client, missingEnvVars, owner, repo, branch } = this.resolveEnvAndClient();
+    const { client, missingEnvVars, owner, repo, branch, configError } = this.resolveEnvAndClient();
     const checkedAt = new Date().toISOString();
 
     if (!client) {
@@ -575,8 +691,8 @@ export class GitHubStorageService {
         initialized: false,
         latencyMs: Date.now() - startedAt,
         checkedAt,
-        error: `Variáveis de ambiente ausentes: ${missingEnvVars.join(', ')}.`,
-        errorCode: 'GITHUB_NOT_CONFIGURED',
+        error: configError || `Variáveis de ambiente ausentes: ${missingEnvVars.join(', ')}.`,
+        errorCode: configError ? 'INVALID_GITHUB_CONFIG' : 'GITHUB_NOT_CONFIGURED',
       };
     }
 

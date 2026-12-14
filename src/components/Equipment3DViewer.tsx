@@ -70,10 +70,16 @@ import {
 } from '../types/mining';
 import { validateUploadedFile } from '../utils/security';
 import {
+  get3DModelFromCacheStorage,
   getAllBinary3DAssetIdsLocal,
   getBinary3DAssetLocal,
+  save3DModelToCacheStorage,
   saveBinary3DAssetLocal,
 } from '../db/indexedDb';
+import {
+  inspectGlbBinaryHeader,
+  inspectGltfJson,
+} from '../services/model3dValidatorService';
 import {
   Annotations3DLayer,
   AnnotationTransformMode,
@@ -312,6 +318,8 @@ interface RigHandles {
   customBasePos?: THREE.Vector3;
   mixer?: THREE.AnimationMixer;
   hasAnimations?: boolean;
+  modelCenter?: [number, number, number];
+  modelRadius?: number;
 }
 
 interface KinematicsTarget {
@@ -1036,34 +1044,110 @@ function buildCompositeMiningAssembly(
   return { group, parts, handles, disposables };
 }
 
+function resolveCustomMeshComponentId(
+  rawNodeName: string,
+  meshIndex: number,
+  usedIds: Set<string>,
+  existingMeta?: Record<string, Component3DMetadata>
+): string {
+  const legacyId = `custom-mesh-${meshIndex}`;
+  if (existingMeta && Object.prototype.hasOwnProperty.call(existingMeta, legacyId)) {
+    usedIds.add(legacyId);
+    return legacyId;
+  }
+  const trimmed = rawNodeName.trim();
+  const isGeneric = !trimmed || /^mesh([_-]?\d+)?$/i.test(trimmed) || /^object([_-]?\d+)?$/i.test(trimmed);
+  if (!isGeneric) {
+    const slug = trimmed
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48);
+    if (slug) {
+      let candidate = `glb-${slug}`;
+      let suffix = 2;
+      while (usedIds.has(candidate)) {
+        candidate = `glb-${slug}-${suffix++}`;
+      }
+      usedIds.add(candidate);
+      return candidate;
+    }
+  }
+  let fallback = legacyId;
+  let seq = meshIndex;
+  while (usedIds.has(fallback)) {
+    fallback = `custom-mesh-${++seq}`;
+  }
+  usedIds.add(fallback);
+  return fallback;
+}
+
 function normalizeAndRegisterLoadedModel(
   root: THREE.Object3D,
   assetName: string,
   parts: ExplodablePart[],
   handles: RigHandles,
   disposables: Array<{ dispose: () => void }>,
-  optimizeTextures = false
+  optimizeTextures = false,
+  existingMeta?: Record<string, Component3DMetadata>
 ) {
+  root.updateMatrixWorld(true);
   const box = new THREE.Box3().setFromObject(root);
   const size = box.getSize(new THREE.Vector3());
-  const maxDim = Math.max(size.x, size.y, size.z, 0.001);
-  const targetScale = 3.8 / maxDim;
-  root.scale.multiplyScalar(targetScale);
+  const hasValidDims =
+    !box.isEmpty() &&
+    Number.isFinite(size.x) &&
+    Number.isFinite(size.y) &&
+    Number.isFinite(size.z) &&
+    Math.max(size.x, size.y, size.z) > 0;
 
+  if (hasValidDims) {
+    const maxDim = Math.max(size.x, size.y, size.z, 0.001);
+    const targetScale = 3.8 / maxDim;
+    root.scale.multiplyScalar(targetScale);
+  }
+
+  root.updateMatrixWorld(true);
   const scaledBox = new THREE.Box3().setFromObject(root);
-  const center = scaledBox.getCenter(new THREE.Vector3());
-  root.position.x -= center.x;
-  root.position.z -= center.z;
-  root.position.y -= scaledBox.min.y;
+  if (!scaledBox.isEmpty() && Number.isFinite(scaledBox.min.y)) {
+    const center = scaledBox.getCenter(new THREE.Vector3());
+    root.position.x -= center.x;
+    root.position.z -= center.z;
+    root.position.y -= scaledBox.min.y;
+  }
 
   const wrapper = new THREE.Group();
   wrapper.add(root);
   wrapper.updateMatrixWorld(true);
+
+  const finalBox = new THREE.Box3().setFromObject(wrapper);
+  const finalSphere = new THREE.Sphere();
+  if (!finalBox.isEmpty()) {
+    finalBox.getBoundingSphere(finalSphere);
+    const c = finalBox.getCenter(new THREE.Vector3());
+    handles.modelCenter = [
+      Number.isFinite(c.x) ? c.x : 0,
+      Number.isFinite(c.y) ? c.y : 1.0,
+      Number.isFinite(c.z) ? c.z : 0,
+    ];
+    handles.modelRadius = Number.isFinite(finalSphere.radius) && finalSphere.radius > 0.2 ? finalSphere.radius : 2.6;
+  } else {
+    handles.modelCenter = [0, 1.0, 0];
+    handles.modelRadius = 2.6;
+  }
+
   handles.customRoot = wrapper;
   handles.customBasePos = wrapper.position.clone();
 
-  const downscaleTextureIfNeeded = (tex: THREE.Texture | null | undefined) => {
-    if (!optimizeTextures || !tex || !tex.image) return;
+  const downscaleTextureIfNeeded = (tex: THREE.Texture | null | undefined, isColorTex = false) => {
+    if (!tex) return;
+    if (isColorTex && tex.colorSpace !== THREE.SRGBColorSpace) {
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.needsUpdate = true;
+    }
+    if (!optimizeTextures || !tex.image) return;
     const img = tex.image as { width?: number; height?: number };
     const w = img.width || 0;
     const h = img.height || 0;
@@ -1085,15 +1169,25 @@ function normalizeAndRegisterLoadedModel(
   };
 
   let meshIndex = 0;
+  const usedComponentIds = new Set<string>();
   root.traverse((child) => {
     if ((child as THREE.Mesh).isMesh) {
       const m = child as THREE.Mesh;
+      if (m.geometry) {
+        if (!m.geometry.attributes?.normal) {
+          m.geometry.computeVertexNormals();
+        }
+        m.geometry.computeBoundingBox();
+        m.geometry.computeBoundingSphere();
+      }
       m.castShadow = true;
       m.receiveShadow = true;
       const idx = meshIndex++;
-      const componentId = `custom-mesh-${idx}`;
-      const partLabel = m.name?.trim() || `${assetName} — Componente ${idx + 1}`;
+      const rawNodeName = (m.name || m.parent?.name || '').trim();
+      const componentId = resolveCustomMeshComponentId(rawNodeName, idx, usedComponentIds, existingMeta);
+      const partLabel = rawNodeName || `${assetName} — Componente ${idx + 1}`;
       m.userData.componentId = componentId;
+      m.userData.rawNodeName = rawNodeName || partLabel;
       m.userData.partTitle = partLabel;
       m.userData.partSpec =
         'Subconjunto carregado do arquivo 3D. Use o Modo Inspeção para registrar especificações técnicas ou vincular arquivos.';
@@ -1108,9 +1202,15 @@ function normalizeAndRegisterLoadedModel(
         cloned.userData.__baseEmissive = std.emissive ? std.emissive.getHex() : 0x000000;
         cloned.userData.__baseEmissiveIntensity =
           typeof std.emissiveIntensity === 'number' ? std.emissiveIntensity : 0;
-        downscaleTextureIfNeeded(std.map);
-        downscaleTextureIfNeeded(std.normalMap);
-        downscaleTextureIfNeeded(std.roughnessMap);
+        if (typeof std.envMapIntensity === 'number') {
+          std.envMapIntensity = Math.max(std.envMapIntensity, 1.08);
+        }
+        downscaleTextureIfNeeded(std.map, true);
+        downscaleTextureIfNeeded(std.emissiveMap, true);
+        downscaleTextureIfNeeded(std.normalMap, false);
+        downscaleTextureIfNeeded(std.roughnessMap, false);
+        downscaleTextureIfNeeded(std.metalnessMap, false);
+        cloned.needsUpdate = true;
         disposables.push(cloned);
         return cloned;
       };
@@ -1123,10 +1223,14 @@ function normalizeAndRegisterLoadedModel(
 
       const b = new THREE.Box3().setFromObject(m);
       const wc = b.isEmpty() ? new THREE.Vector3(0, 1, 0) : b.getCenter(new THREE.Vector3());
-      const dir = wc.clone();
-      dir.y = Math.max(0.25, dir.y);
-      if (dir.lengthSq() < 0.01) dir.set(0, 0.6, 0);
-      dir.normalize().multiplyScalar(0.8);
+      const isSkinned = Boolean((m as THREE.SkinnedMesh).isSkinnedMesh);
+      const dir = new THREE.Vector3(0, 0, 0);
+      if (!isSkinned) {
+        dir.copy(wc);
+        dir.y = Math.max(0.25, dir.y);
+        if (dir.lengthSq() < 0.01) dir.set(0, 0.6, 0);
+        dir.normalize().multiplyScalar(0.8);
+      }
 
       parts.push({
         componentId,
@@ -1561,6 +1665,8 @@ interface SceneRigProps {
   activeAppId?: string;
   emptyScene?: boolean;
   onSingleMeshDetected?: (isSingleMesh: boolean) => void;
+  onModelBoundsChange?: (bounds: { center: [number, number, number]; radius: number }) => void;
+  modelBoundsRef?: React.MutableRefObject<{ center: [number, number, number]; radius: number }>;
 }
 
 const MiningEquipmentScene: React.FC<SceneRigProps> = ({
@@ -1620,6 +1726,8 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
   activeAppId,
   emptyScene = false,
   onSingleMeshDetected,
+  onModelBoundsChange,
+  modelBoundsRef,
 }) => {
   const { gl, scene, camera, invalidate } = useThree();
   const rootGroupRef = useRef<THREE.Group | null>(null);
@@ -1893,6 +2001,7 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
         name: p.partTitle,
         defaultSpec: p.partSpec,
         worldCenter: p.worldCenter,
+        nodeName: typeof p.mesh.userData?.rawNodeName === 'string' ? p.mesh.userData.rawNodeName : undefined,
       };
     });
     partMeshLookupRef.current = meshLookup;
@@ -1900,12 +2009,13 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
     onComponentsDetected?.(list);
   };
 
-  // Build procedural rig OR parse custom 3D file (.glb / .gltf / .stl / .obj) up to 25 MB progressively
+  // Build procedural rig OR parse custom 3D file (.glb / .gltf / .stl / .obj) safely with AbortController & CacheStorage
   useEffect(() => {
     const container = rootGroupRef.current;
     if (!container) return;
 
     let cancelled = false;
+    const abortController = new AbortController();
     const disposables: Array<{ dispose: () => void }> = [];
     container.clear();
     partsRef.current = [];
@@ -1934,9 +2044,37 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
       customPartLiftY: 0,
     };
 
+    const syncBoundsAndFrame = (customModelLoaded: boolean) => {
+      container.updateMatrixWorld(true);
+      const b = new THREE.Box3().setFromObject(container);
+      const s = new THREE.Sphere();
+      if (!b.isEmpty()) {
+        b.getBoundingSphere(s);
+        const c = b.getCenter(new THREE.Vector3());
+        const center: [number, number, number] = [
+          Number.isFinite(c.x) ? Number(c.x.toFixed(2)) : 0,
+          Number.isFinite(c.y) ? Number(c.y.toFixed(2)) : 1.0,
+          Number.isFinite(c.z) ? Number(c.z.toFixed(2)) : 0,
+        ];
+        const radius = Number.isFinite(s.radius) && s.radius > 0.35 ? s.radius : 2.8;
+        onModelBoundsChange?.({ center, radius });
+        if (customModelLoaded) {
+          const dist = Math.max(4.4, radius * 2.5);
+          const pose = computeCameraPresetPose('iso', center, dist);
+          cameraPresetRef.current = {
+            pos: new THREE.Vector3(...pose.position),
+            target: new THREE.Vector3(...pose.target),
+          };
+        }
+      } else {
+        onModelBoundsChange?.({ center: INITIAL_ORBIT_TARGET, radius: 2.8 });
+      }
+    };
+
     if (emptyScene) {
       publishDetectedParts([]);
       onSingleMeshDetected?.(false);
+      onModelBoundsChange?.({ center: INITIAL_ORBIT_TARGET, radius: 2.8 });
       invalidate();
       return;
     }
@@ -1950,6 +2088,7 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
       handlesRef.current = assembly.handles;
       disposables.push(...assembly.disposables);
       publishDetectedParts(assembly.parts);
+      syncBoundsAndFrame(false);
       applyVisualOverrides();
     } else if (activeAsset) {
       onCustomLoadState({
@@ -1962,39 +2101,50 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
       const kind = activeAsset.sourceKind;
 
       const loadAssetBuffer = async (): Promise<ArrayBuffer> => {
-        if (activeAsset.hasLocalBlob) {
-          const local = await getBinary3DAssetLocal(activeAsset.id);
-          if (local?.blob) {
-            onCustomLoadState({
-              loading: true,
-              progress: 72,
-              stage: 'Processando malha 3D local (IndexedDB)...',
-              error: null,
-              hasAnim: false,
-            });
-            return local.blob.arrayBuffer();
-          }
-        } else {
-          // Check IndexedDB automatic offline cache even if flag wasn't set on metadata
-          const cachedLocal = await getBinary3DAssetLocal(activeAsset.id).catch(() => null);
-          if (cachedLocal?.blob) {
-            onAssetCachedOffline?.(activeAsset.id);
-            onCustomLoadState({
-              loading: true,
-              progress: 72,
-              stage: 'Carregando modelo 3D em cache offline...',
-              error: null,
-              hasAnim: false,
-            });
-            return cachedLocal.blob.arrayBuffer();
-          }
+        const local = await getBinary3DAssetLocal(activeAsset.id).catch(() => null);
+        if (local?.blob && local.blob.size > 0) {
+          onAssetCachedOffline?.(activeAsset.id);
+          onCustomLoadState({
+            loading: true,
+            progress: 72,
+            stage: 'Carregando modelo 3D local (IndexedDB)...',
+            error: null,
+            hasAnim: false,
+          });
+          return local.blob.arrayBuffer();
         }
+
+        const cacheStorageHit = await get3DModelFromCacheStorage(activeAsset.id).catch(() => null);
+        if (cacheStorageHit?.blob && cacheStorageHit.blob.size > 0) {
+          const buf = await cacheStorageHit.blob.arrayBuffer();
+          saveBinary3DAssetLocal({
+            id: activeAsset.id,
+            fileName: cacheStorageHit.fileName,
+            mimeType: cacheStorageHit.mimeType,
+            size: cacheStorageHit.blob.size,
+            blob: cacheStorageHit.blob,
+            savedAt: new Date().toISOString(),
+          }).catch(() => undefined);
+          onAssetCachedOffline?.(activeAsset.id);
+          onCustomLoadState({
+            loading: true,
+            progress: 72,
+            stage: 'Carregando modelo 3D em cache offline...',
+            error: null,
+            hasAnim: false,
+          });
+          return buf;
+        }
+
         const rawSourceUrl = activeAsset.fileServerUrl || activeAsset.fileDataUrl;
         if (!rawSourceUrl) {
           throw new Error('Arquivo 3D não encontrado no armazenamento local nem no servidor.');
         }
         const sourceUrl = buildAppAssetUrl(rawSourceUrl, activeAppId);
-        const response = await fetch(sourceUrl);
+        const response = await fetch(sourceUrl, {
+          signal: abortController.signal,
+          credentials: 'include',
+        });
         if (!response.ok) {
           throw new Error(`Falha ao baixar modelo 3D (HTTP ${response.status}).`);
         }
@@ -2039,7 +2189,19 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
           resultBuffer = await response.arrayBuffer();
         }
 
-        // Cache remote 3D binary automatically in IndexedDB for offline field use
+        if (kind === 'glb') {
+          const hdr = inspectGlbBinaryHeader(resultBuffer);
+          if (!hdr.valid) {
+            throw new Error(hdr.error || 'Arquivo GLB inválido recebido do servidor.');
+          }
+        } else if (kind === 'gltf') {
+          const gltfCheck = inspectGltfJson(new TextDecoder().decode(resultBuffer));
+          if (!gltfCheck.valid) {
+            throw new Error(gltfCheck.error || 'Arquivo GLTF inválido recebido do servidor.');
+          }
+        }
+
+        // Cache validated remote 3D binary automatically in IndexedDB + Cache Storage for offline field use
         if (!cancelled && resultBuffer.byteLength > 0) {
           const mimeType =
             kind === 'glb'
@@ -2047,14 +2209,24 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
               : kind === 'gltf'
               ? 'model/gltf+json'
               : 'application/octet-stream';
-          saveBinary3DAssetLocal({
-            id: activeAsset.id,
-            fileName: activeAsset.fileName || `${activeAsset.name}.${kind}`,
-            mimeType,
-            size: resultBuffer.byteLength,
-            blob: new Blob([resultBuffer], { type: mimeType }),
-            savedAt: new Date().toISOString(),
-          })
+          const cachedBlob = new Blob([resultBuffer], { type: mimeType });
+          const fileName = activeAsset.fileName || `${activeAsset.name}.${kind}`;
+          Promise.all([
+            saveBinary3DAssetLocal({
+              id: activeAsset.id,
+              fileName,
+              mimeType,
+              size: resultBuffer.byteLength,
+              blob: cachedBlob,
+              savedAt: new Date().toISOString(),
+            }),
+            save3DModelToCacheStorage({
+              id: activeAsset.id,
+              fileName,
+              mimeType,
+              blob: cachedBlob,
+            }),
+          ])
             .then(() => {
               if (!cancelled) onAssetCachedOffline?.(activeAsset.id);
             })
@@ -2070,11 +2242,14 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
         try {
           const buffer = await loadAssetBuffer();
           if (cancelled || !rootGroupRef.current) return;
+          if (!buffer || buffer.byteLength === 0) {
+            throw new Error('O arquivo 3D retornado está vazio.');
+          }
 
           onCustomLoadState({
             loading: true,
             progress: 92,
-            stage: 'Montando geometria e texturas na cena...',
+            stage: 'Validando e montando geometria 3D na cena...',
             error: null,
             hasAnim: false,
           });
@@ -2102,6 +2277,12 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
           };
 
           if (kind === 'glb' || kind === 'gltf') {
+            if (kind === 'glb') {
+              const hdr = inspectGlbBinaryHeader(buffer);
+              if (!hdr.valid) {
+                throw new Error(hdr.error || 'Arquivo GLB corrompido.');
+              }
+            }
             const dracoLoader = new DRACOLoader();
             dracoLoader.setDecoderPath('/draco/');
             activeDracoLoader = dracoLoader;
@@ -2122,8 +2303,19 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
                   customParts,
                   customHandles,
                   disposables,
-                  optimizeTextures
+                  optimizeTextures,
+                  componentsMetaRef.current
                 );
+                if (customParts.length === 0) {
+                  onCustomLoadState({
+                    loading: false,
+                    progress: null,
+                    stage: '',
+                    error: 'O arquivo 3D foi lido, mas não possui nenhuma malha renderizável (0 meshes).',
+                    hasAnim: false,
+                  });
+                  return;
+                }
                 let hasAnim = false;
                 if (gltf.animations && gltf.animations.length > 0) {
                   const mixer = new THREE.AnimationMixer(gltf.scene);
@@ -2148,6 +2340,7 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
                 handlesRef.current = customHandles;
                 publishDetectedParts(customParts);
                 onSingleMeshDetected?.(customParts.length <= 1);
+                syncBoundsAndFrame(true);
                 applyVisualOverrides();
                 invalidate();
                 onCustomLoadState({ loading: false, progress: null, stage: '', error: null, hasAnim });
@@ -2183,13 +2376,15 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
               customParts,
               customHandles,
               disposables,
-              optimizeTextures
+              optimizeTextures,
+              componentsMetaRef.current
             );
             rootGroupRef.current.add(wrapped);
             partsRef.current = customParts;
             handlesRef.current = customHandles;
             publishDetectedParts(customParts);
             onSingleMeshDetected?.(customParts.length <= 1);
+            syncBoundsAndFrame(true);
             applyVisualOverrides();
             invalidate();
             onCustomLoadState({ loading: false, progress: null, stage: '', error: null, hasAnim: false });
@@ -2216,32 +2411,36 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
               customParts,
               customHandles,
               disposables,
-              optimizeTextures
+              optimizeTextures,
+              componentsMetaRef.current
             );
             rootGroupRef.current.add(wrapped);
             partsRef.current = customParts;
             handlesRef.current = customHandles;
             publishDetectedParts(customParts);
             onSingleMeshDetected?.(customParts.length <= 1);
+            syncBoundsAndFrame(true);
             applyVisualOverrides();
             invalidate();
             onCustomLoadState({ loading: false, progress: null, stage: '', error: null, hasAnim: false });
           }
         } catch (err) {
-          if (!cancelled) {
-            onCustomLoadState({
-              loading: false,
-              progress: null,
-              stage: '',
-              error: err instanceof Error ? err.message : 'Falha ao carregar o arquivo 3D selecionado.',
-              hasAnim: false,
-            });
+          if (cancelled || (err instanceof DOMException && err.name === 'AbortError')) {
+            return;
           }
+          onCustomLoadState({
+            loading: false,
+            progress: null,
+            stage: '',
+            error: err instanceof Error ? err.message : 'Falha ao carregar o arquivo 3D selecionado.',
+            hasAnim: false,
+          });
         }
       })();
 
       return () => {
         cancelled = true;
+        abortController.abort();
         activeDracoLoader?.dispose();
         handlesRef.current.mixer?.stopAllAction();
         container.clear();
@@ -2263,6 +2462,7 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
 
     return () => {
       cancelled = true;
+      abortController.abort();
       handlesRef.current.mixer?.stopAllAction();
       container.clear();
       const uniqueDisposables = new Set(disposables);
@@ -2484,7 +2684,10 @@ const MiningEquipmentScene: React.FC<SceneRigProps> = ({
       if (Math.abs(zoomDeltaRef.current) > 0.001) {
         _zoomVec.copy(camera.position).sub(controls.target);
         const dist = _zoomVec.length();
-        const nextDist = THREE.MathUtils.clamp(dist + zoomDeltaRef.current, 2.2, 16);
+        const radius = modelBoundsRef?.current?.radius || 2.8;
+        const minD = Math.max(0.45, radius * 0.35);
+        const maxD = Math.max(24, radius * 8);
+        const nextDist = THREE.MathUtils.clamp(dist + zoomDeltaRef.current, minD, maxD);
         _zoomVec.normalize().multiplyScalar(nextDist);
         camera.position.copy(controls.target).add(_zoomVec);
         zoomDeltaRef.current = 0;
@@ -2950,6 +3153,14 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
   const [isSingleMeshModel, setIsSingleMeshModel] = useState(false);
   const [gesturesPaused, setGesturesPaused] = useState(false);
   const gesturesPausedRef = useRef(false);
+  const [modelBounds, setModelBounds] = useState<{ center: [number, number, number]; radius: number }>({
+    center: INITIAL_ORBIT_TARGET,
+    radius: 2.8,
+  });
+  const modelBoundsRef = useRef<{ center: [number, number, number]; radius: number }>({
+    center: INITIAL_ORBIT_TARGET,
+    radius: 2.8,
+  });
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -4323,7 +4534,9 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
 
   const applyCameraPreset = (preset: CameraPresetId | 'side') => {
     const normalized: CameraPresetId = preset === 'side' ? 'right' : preset;
-    const pose = computeCameraPresetPose(normalized, INITIAL_ORBIT_TARGET, 8.2);
+    const bounds = modelBoundsRef.current;
+    const distance = Math.max(4.6, bounds.radius * 2.55);
+    const pose = computeCameraPresetPose(normalized, bounds.center, distance);
     cameraPresetRef.current = {
       pos: new THREE.Vector3(...pose.position),
       target: new THREE.Vector3(...pose.target),
@@ -4591,7 +4804,7 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
             frameloop="demand"
             shadows={resolvedQuality.shadows}
             dpr={resolvedQuality.dpr}
-            camera={{ position: [5.6, 3.6, 6.0], fov: 42, near: 0.1, far: 100 }}
+            camera={{ position: [5.6, 3.6, 6.0], fov: 42, near: 0.05, far: 200 }}
             gl={{
               alpha: true,
               preserveDrawingBuffer: true,
@@ -4661,6 +4874,11 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
               }}
               onWebglContextChange={setWebglLost}
               emptyScene={emptyScene}
+              modelBoundsRef={modelBoundsRef}
+              onModelBoundsChange={(nextBounds) => {
+                modelBoundsRef.current = nextBounds;
+                setModelBounds(nextBounds);
+              }}
               onSingleMeshDetected={(single) => {
                 setIsSingleMeshModel(single);
                 onSingleMeshChange?.(single);
@@ -4732,10 +4950,10 @@ export const Equipment3DViewer: React.FC<Equipment3DViewerProps> = ({
               }}
               autoRotate={kinUi.autoOrbit}
               autoRotateSpeed={1.6}
-              minDistance={1.4}
-              maxDistance={24}
+              minDistance={Math.max(0.45, modelBounds.radius * 0.35)}
+              maxDistance={Math.max(24, modelBounds.radius * 8)}
               maxPolarAngle={Math.PI / 2 - 0.04}
-              target={INITIAL_ORBIT_TARGET}
+              target={modelBounds.center}
               onStart={() => {
                 cameraPresetRef.current = null;
               }}

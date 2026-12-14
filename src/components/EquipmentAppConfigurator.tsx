@@ -2,28 +2,37 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  Box,
   Check,
   CheckSquare,
   Copy,
+  Database,
   Download,
   ExternalLink,
   Eye,
   Globe,
   Link2,
+  Loader2,
   Plus,
   Power,
+  RefreshCw,
   Save,
   Smartphone,
   Square,
   Trash2,
+  Wifi,
 } from 'lucide-react';
 import {
   ALL_EQUIPMENT_PUBLICATION_FIELDS,
   AppExternalLinkItem,
+  AppModel3DLibraryConfig,
   EquipmentModel,
   EquipmentPublicationFieldKey,
   EquipmentPublicationSections,
   EquipmentSpecFieldKey,
+  Model3DLibraryConnectionStatus,
+  Model3DLibrarySourceType,
+  RemoteModel3DItem,
   ScopedAppPackage,
   ScopedEquipmentDataSelection,
   TrainingContent,
@@ -38,8 +47,11 @@ import {
   generatePublicationCode,
   normalizePublicationSectionsClient,
   normalizeSectionOrderClient,
+  saveAppModel3DLibraryConfig,
   slugifyAppName,
+  testApp3DLibraryUrl,
 } from '../services/scopedAppService';
+import { listRemoteModelsForApp } from '../services/remote3DLibraryService';
 import { validateSafeUrl } from '../utils/security';
 
 interface EquipmentAppConfiguratorProps {
@@ -182,6 +194,36 @@ export const EquipmentAppConfigurator: React.FC<EquipmentAppConfiguratorProps> =
   const [busyAction, setBusyAction] = useState<'draft' | 'publish' | 'unpublish' | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
 
+  // Per-app 3D Model Library URL Config
+  const [libName, setLibName] = useState<string>(
+    existingApp?.model3DLibraryConfig?.libraryName ||
+      (equipment ? `Biblioteca 3D · ${equipment.model}` : 'Biblioteca 3D do Equipamento')
+  );
+  const [libSourceUrl, setLibSourceUrl] = useState<string>(
+    existingApp?.model3DLibraryConfig?.sourceUrl || ''
+  );
+  const [libSourceType, setLibSourceType] = useState<Model3DLibrarySourceType>(
+    existingApp?.model3DLibraryConfig?.sourceType || 'auto'
+  );
+  const [libDescription, setLibDescription] = useState<string>(
+    existingApp?.model3DLibraryConfig?.description || ''
+  );
+  const [libConnectionStatus, setLibConnectionStatus] = useState<Model3DLibraryConnectionStatus>(
+    existingApp?.model3DLibraryConfig?.connectionStatus || 'untested'
+  );
+  const [libLastSyncAt, setLibLastSyncAt] = useState<string | undefined>(
+    existingApp?.model3DLibraryConfig?.lastSyncAt
+  );
+  const [libLastSyncCount, setLibLastSyncCount] = useState<number | undefined>(
+    existingApp?.model3DLibraryConfig?.lastSyncCount
+  );
+  const [libLastError, setLibLastError] = useState<string | undefined>(
+    existingApp?.model3DLibraryConfig?.lastError
+  );
+  const [libRemoteFiles, setLibRemoteFiles] = useState<RemoteModel3DItem[]>([]);
+  const [libShowFiles, setLibShowFiles] = useState(false);
+  const [libBusy, setLibBusy] = useState<'test' | 'save' | 'sync' | 'preview' | null>(null);
+
   // Sync defaults cleanly when switching equipment while creating a new app
   useEffect(() => {
     if (existingApp || !equipment) return;
@@ -198,6 +240,16 @@ export const EquipmentAppConfigurator: React.FC<EquipmentAppConfiguratorProps> =
     setAllowedComponentIds([]);
     setAllowedAttachmentIds([]);
     setSelectedGalleryIds([]);
+    setLibName(`Biblioteca 3D · ${equipment.model}`);
+    setLibSourceUrl('');
+    setLibSourceType('auto');
+    setLibDescription('');
+    setLibConnectionStatus('untested');
+    setLibLastSyncAt(undefined);
+    setLibLastSyncCount(undefined);
+    setLibLastError(undefined);
+    setLibRemoteFiles([]);
+    setLibShowFiles(false);
   }, [equipment?.id, existingApp]);
 
   const custom3DAssets = useMemo(
@@ -479,6 +531,21 @@ export const EquipmentAppConfigurator: React.FC<EquipmentAppConfiguratorProps> =
       selected3DAssetIds: pubSections.model3d ? selected3DAssetIds : [],
     };
 
+    const currentLibConfig: AppModel3DLibraryConfig | undefined =
+      libSourceUrl.trim() || existingApp?.model3DLibraryConfig
+        ? {
+            libraryName: libName.trim() || `Biblioteca 3D · ${equipment.model}`,
+            equipmentId: equipment.id,
+            sourceUrl: libSourceUrl.trim(),
+            sourceType: libSourceType,
+            description: libDescription.trim() || undefined,
+            connectionStatus: libConnectionStatus,
+            lastSyncAt: libLastSyncAt,
+            lastSyncCount: libLastSyncCount,
+            lastError: libLastError,
+          }
+        : undefined;
+
     const pkg = await createScopedAppPackage({
       existingId: existingApp?.id,
       publicationCode:
@@ -505,6 +572,7 @@ export const EquipmentAppConfigurator: React.FC<EquipmentAppConfiguratorProps> =
       selectedGalleryIds: pubSections.imageGallery ? selectedGalleryIds : [],
       enabledSections: deriveAppModuleSectionsFromPublication(pubSections),
       externalLinks: pubSections.externalLinks ? externalLinks : [],
+      model3DLibraryConfig: currentLibConfig,
       version: existingApp ? existingApp.version + 1 : 1,
       published: forPublish ? true : Boolean(existingApp?.published),
       publicationStatus: forPublish
@@ -519,6 +587,91 @@ export const EquipmentAppConfigurator: React.FC<EquipmentAppConfiguratorProps> =
     });
 
     return pkg;
+  };
+
+  const handleTestLibraryConnection = async (mode: 'test' | 'sync' | 'preview') => {
+    if (!equipment) return;
+    if (!libSourceUrl.trim()) {
+      onNotify('Informe a URL de origem dos modelos 3D antes de testar.', 'error');
+      return;
+    }
+    setLibBusy(mode);
+    try {
+      const res =
+        mode === 'sync'
+          ? await listRemoteModelsForApp({
+              appSlugOrId: existingApp?.id,
+              config: {
+                libraryName: libName.trim() || `Biblioteca 3D · ${equipment.model}`,
+                equipmentId: equipment.id,
+                sourceUrl: libSourceUrl.trim(),
+                sourceType: libSourceType,
+                connectionStatus: libConnectionStatus,
+              },
+              equipmentId: equipment.id,
+            })
+          : await testApp3DLibraryUrl({
+              sourceUrl: libSourceUrl.trim(),
+              sourceType: libSourceType,
+              equipmentId: equipment.id,
+            });
+
+      setLibConnectionStatus(res.connectionStatus);
+      setLibLastSyncAt(res.checkedAt);
+      setLibLastSyncCount(res.models.length);
+      setLibLastError(res.ok ? undefined : res.error);
+      setLibRemoteFiles(res.models);
+      if (mode === 'preview' || (res.ok && res.models.length > 0)) {
+        setLibShowFiles(true);
+      }
+      if (res.ok) {
+        onNotify(
+          `Conexão validada! ${res.models.length} arquivo(s) .GLB/.GLTF encontrado(s) para ${equipment.model}.`,
+          'success'
+        );
+      } else {
+        onNotify(res.error || 'Falha ao conectar com a URL da biblioteca 3D.', 'error');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao testar URL 3D.';
+      setLibConnectionStatus('error');
+      setLibLastError(msg);
+      onNotify(msg, 'error');
+    } finally {
+      setLibBusy(null);
+    }
+  };
+
+  const handleSaveLibraryUrl = async () => {
+    if (!equipment) return;
+    setLibBusy('save');
+    try {
+      const cfg: AppModel3DLibraryConfig = {
+        libraryName: libName.trim() || `Biblioteca 3D · ${equipment.model}`,
+        equipmentId: equipment.id,
+        sourceUrl: libSourceUrl.trim(),
+        sourceType: libSourceType,
+        description: libDescription.trim() || undefined,
+        connectionStatus: libConnectionStatus,
+        lastSyncAt: libLastSyncAt,
+        lastSyncCount: libLastSyncCount,
+        lastError: libLastError,
+      };
+      if (existingApp) {
+        const updated = await saveAppModel3DLibraryConfig(existingApp.id, cfg);
+        setLibConnectionStatus(updated.model3DLibraryConfig?.connectionStatus || cfg.connectionStatus);
+        onNotify(`URL 3D salva e vinculada exclusivamente a ${updated.appName}!`, 'success');
+      } else {
+        const draftPkg = await buildPackage(false);
+        if (draftPkg) {
+          await onSaveDraft(draftPkg);
+        }
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Erro ao salvar URL da biblioteca 3D.', 'error');
+    } finally {
+      setLibBusy(null);
+    }
   };
 
   const handleAction = async (mode: 'draft' | 'publish' | 'preview') => {
@@ -957,6 +1110,217 @@ export const EquipmentAppConfigurator: React.FC<EquipmentAppConfiguratorProps> =
             </div>
           </div>
 
+          {/* Dedicated Per-App 3D Database URL Config */}
+          <div className="bg-white dark:bg-[#131E2E] rounded-2xl border border-slate-200 dark:border-[#2A394E] p-5 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <span className="text-[11px] font-mono uppercase tracking-wider text-[#F28C28] inline-flex items-center gap-1.5">
+                  <Database className="w-3.5 h-3.5" />
+                  URL DO BANCO DE DADOS DE MODELOS 3D (GLB)
+                </span>
+                <h3 className="font-display font-bold text-base text-[#101B2D] dark:text-[#E9EDF2] mt-0.5">
+                  Origem Remota Exclusiva de Modelos 3D
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-[#9FB0C7]">
+                  Cada aplicativo possui sua própria URL isolada para importar e atualizar modelos .GLB/.GLTF no dispositivo.
+                </p>
+              </div>
+              <span
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold uppercase tracking-wide ${
+                  libConnectionStatus === 'connected'
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+                    : libConnectionStatus === 'auth_required'
+                    ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30'
+                    : libConnectionStatus === 'error'
+                    ? 'bg-red-500/15 text-red-700 dark:text-red-300 border border-red-500/30'
+                    : 'bg-slate-100 dark:bg-[#1B2738] text-slate-600 dark:text-[#9FB0C7] border border-slate-200 dark:border-[#2A394E]'
+                }`}
+              >
+                {libConnectionStatus === 'connected'
+                  ? 'Conectado'
+                  : libConnectionStatus === 'auth_required'
+                  ? 'Requer Acesso / Drive'
+                  : libConnectionStatus === 'error'
+                  ? 'Erro de Conexão'
+                  : 'Não testado'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label className="text-xs font-bold block mb-1">Nome da biblioteca 3D</label>
+                <input
+                  type="text"
+                  value={libName}
+                  onChange={(e) => setLibName(e.target.value)}
+                  placeholder="Ex: Banco 3D EX1200-7"
+                  className="w-full min-h-[44px] px-3 rounded-xl border border-slate-200 dark:border-[#2A394E] bg-slate-50 dark:bg-[#1B2738] text-sm"
+                />
+              </div>
+
+              <div>
+                <label className="text-xs font-bold block mb-1">Equipamento associado (isolamento estrito)</label>
+                <input
+                  type="text"
+                  readOnly
+                  value={equipment ? `${equipment.manufacturer} ${equipment.model}` : 'Nenhum selecionado'}
+                  className="w-full min-h-[44px] px-3 rounded-xl border border-slate-200 dark:border-[#2A394E] bg-slate-100 dark:bg-[#0F1926] text-xs font-semibold text-slate-600 dark:text-[#9FB0C7]"
+                />
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="text-xs font-bold block mb-1">URL de origem dos arquivos (.GLB / Pasta Drive / JSON / GitHub)</label>
+                <input
+                  type="url"
+                  value={libSourceUrl}
+                  onChange={(e) => {
+                    setLibSourceUrl(e.target.value);
+                    setLibConnectionStatus('untested');
+                  }}
+                  placeholder="https://drive.google.com/drive/folders/... ou https://.../models.json ou https://.../modelo.glb"
+                  className="w-full min-h-[44px] px-3 rounded-xl border border-slate-200 dark:border-[#2A394E] bg-slate-50 dark:bg-[#1B2738] font-mono text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="text-xs font-bold block mb-1">Tipo de origem</label>
+                <select
+                  value={libSourceType}
+                  onChange={(e) => setLibSourceType(e.target.value as Model3DLibrarySourceType)}
+                  className="w-full min-h-[44px] px-3 rounded-xl border border-slate-200 dark:border-[#2A394E] bg-slate-50 dark:bg-[#1B2738] text-xs font-semibold"
+                >
+                  <option value="auto">Detecção Automática</option>
+                  <option value="google_drive">Pasta do Google Drive</option>
+                  <option value="json_manifest">Catálogo JSON / API</option>
+                  <option value="github">Diretório GitHub</option>
+                  <option value="direct_glb">Arquivo .GLB / .GLTF Direto</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="text-xs font-bold block mb-1">Data da última sincronização</label>
+                <input
+                  type="text"
+                  readOnly
+                  value={
+                    libLastSyncAt
+                      ? `${new Date(libLastSyncAt).toLocaleString('pt-BR')} (${libLastSyncCount ?? 0} arquivo(s))`
+                      : 'Ainda não sincronizado'
+                  }
+                  className="w-full min-h-[44px] px-3 rounded-xl border border-slate-200 dark:border-[#2A394E] bg-slate-100 dark:bg-[#0F1926] text-xs font-mono text-slate-600 dark:text-[#9FB0C7]"
+                />
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="text-xs font-bold block mb-1">Descrição da biblioteca</label>
+                <input
+                  type="text"
+                  value={libDescription}
+                  onChange={(e) => setLibDescription(e.target.value)}
+                  placeholder="Ex: Modelos 3D oficiais de alta resolução e subconjuntos para instalação offline."
+                  className="w-full min-h-[44px] px-3 rounded-xl border border-slate-200 dark:border-[#2A394E] bg-slate-50 dark:bg-[#1B2738] text-xs"
+                />
+              </div>
+            </div>
+
+            {libLastError && (
+              <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 text-xs text-red-700 dark:text-red-300">
+                {libLastError}
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-2 pt-1">
+              <button
+                type="button"
+                disabled={libBusy !== null}
+                onClick={() => handleTestLibraryConnection('test')}
+                className="min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-[#2A394E] hover:border-[#F28C28] bg-slate-50 dark:bg-[#1B2738] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                {libBusy === 'test' ? <Loader2 className="w-4 h-4 animate-spin text-[#F28C28]" /> : <Wifi className="w-4 h-4 text-[#F28C28]" />}
+                TESTAR CONEXÃO
+              </button>
+
+              <button
+                type="button"
+                disabled={libBusy !== null}
+                onClick={handleSaveLibraryUrl}
+                className="min-h-[44px] px-3.5 rounded-xl bg-[#101B2D] hover:bg-[#1E2E48] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                {libBusy === 'save' ? <Loader2 className="w-4 h-4 animate-spin text-[#F28C28]" /> : <Save className="w-4 h-4 text-[#F28C28]" />}
+                SALVAR URL
+              </button>
+
+              <button
+                type="button"
+                disabled={libBusy !== null}
+                onClick={() => handleTestLibraryConnection('sync')}
+                className="min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-[#2A394E] hover:border-[#F28C28] bg-slate-50 dark:bg-[#1B2738] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                {libBusy === 'sync' ? <Loader2 className="w-4 h-4 animate-spin text-[#F28C28]" /> : <RefreshCw className="w-4 h-4 text-[#F28C28]" />}
+                ATUALIZAR BIBLIOTECA
+              </button>
+
+              <button
+                type="button"
+                disabled={libBusy !== null}
+                onClick={() => {
+                  if (libRemoteFiles.length > 0) {
+                    setLibShowFiles((v) => !v);
+                  } else {
+                    handleTestLibraryConnection('preview');
+                  }
+                }}
+                className="min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-[#2A394E] hover:border-[#F28C28] bg-slate-50 dark:bg-[#1B2738] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Eye className="w-4 h-4 text-[#F28C28]" />
+                VISUALIZAR ARQUIVOS
+              </button>
+            </div>
+
+            {libShowFiles && (
+              <div className="rounded-xl border border-slate-200 dark:border-[#2A394E] bg-slate-50 dark:bg-[#0F1926] p-3 space-y-2">
+                <div className="flex items-center justify-between text-xs font-bold">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Box className="w-3.5 h-3.5 text-[#F28C28]" />
+                    Arquivos encontrados na URL ({libRemoteFiles.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setLibShowFiles(false)}
+                    className="text-[11px] text-slate-500 hover:text-[#F28C28] cursor-pointer"
+                  >
+                    Ocultar
+                  </button>
+                </div>
+                {libRemoteFiles.length === 0 ? (
+                  <p className="text-xs text-slate-500 dark:text-[#9FB0C7]">
+                    Nenhum arquivo .GLB/.GLTF listado para esta URL até o momento.
+                  </p>
+                ) : (
+                  <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                    {libRemoteFiles.map((rf) => (
+                      <div
+                        key={rf.id}
+                        className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-white dark:bg-[#131E2E] border border-slate-200 dark:border-[#2A394E] text-xs"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-semibold truncate">{rf.name}</p>
+                          <p className="font-mono text-[10px] text-slate-500 truncate">{rf.fileName}</p>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0 font-mono text-[11px] tabular-nums text-slate-500">
+                          <span className="uppercase">{rf.format}</span>
+                          {typeof rf.sizeBytes === 'number' && rf.sizeBytes > 0 && (
+                            <span>{(rf.sizeBytes / (1024 * 1024)).toFixed(2)} MB</span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
           {/* 17 Granular Checkboxes + Display Ordering */}
           <div className="bg-white dark:bg-[#131E2E] rounded-2xl border border-slate-200 dark:border-[#2A394E] p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1217,6 +1581,11 @@ export const EquipmentAppConfigurator: React.FC<EquipmentAppConfiguratorProps> =
                     setBusyAction('unpublish');
                     try {
                       await onUnpublishApp(existingApp.id);
+                    } catch (err) {
+                      onNotify(
+                        err instanceof Error ? err.message : 'Erro ao despublicar aplicativo.',
+                        'error'
+                      );
                     } finally {
                       setBusyAction(null);
                     }

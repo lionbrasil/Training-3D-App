@@ -18,11 +18,14 @@ import {
   GitBranch,
   Globe,
   HardDrive,
+  HelpCircle,
   Home,
   Image as ImageIcon,
   Info,
   Layers,
   Lock,
+  Mic,
+  MicOff,
   Play,
   QrCode,
   RotateCcw,
@@ -32,6 +35,8 @@ import {
   Thermometer,
   Truck,
   Video,
+  Volume2,
+  VolumeX,
   Wifi,
   WifiOff,
   Wrench,
@@ -56,7 +61,7 @@ import {
   normalizeSectionOrderClient,
   recordAppAccessOnServer,
 } from '../services/scopedAppService';
-import { buildAppAssetUrl } from '../services/authService';
+import { buildAppAssetUrl, getAppScopeToken } from '../services/authService';
 import { validateSafeUrl } from '../utils/security';
 import {
   cacheAssetOffline,
@@ -68,19 +73,21 @@ import {
 import { resolveAssetOfflineAvailability } from '../utils/mobile3dUtils';
 import { Equipment3DViewer, Equipment3DViewerHandle } from './Equipment3DViewer';
 import { ErrorBoundary } from './ErrorBoundary';
-import {
-  ComponentInspectionDrawer,
-  DetectedComponentInfo,
-} from './ComponentInspectionDrawer';
+import { DetectedComponentInfo } from './ComponentInspectionDrawer';
 import { InteractiveObjectContentModal } from './AnnotationObjectInspector';
 import { DEFAULT_INTERACTION_SETTINGS } from '../services/handTrackingService';
 import { useOnlineStatus, usePWAInstall } from './PWAInstallControl';
 import { InternalMediaViewerModal } from './InternalMediaViewerModal';
+import { useVoiceTrainingAssistant } from '../hooks/useVoiceTrainingAssistant';
+import { VoiceCommandsHelpPanel } from './VoiceCommandsHelpPanel';
 import {
-  createVoiceRecognitionController,
-  VoiceCommandMatch,
-  VoiceRecognitionController,
-} from '../services/voiceCommandService';
+  Interactive3DWorkspace,
+  WorkspaceHandCursorState,
+} from './Interactive3DWorkspace';
+import {
+  isVideoLikeUrl,
+  resolveComponentAttachmentToMediaItem,
+} from '../utils/mediaEmbedUtils';
 
 type ClientAppViewSection =
   | 'home'
@@ -152,10 +159,13 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
 
   // 3D Viewer State
   const viewerRef = useRef<Equipment3DViewerHandle | null>(null);
+  const splitWorkspaceRef = useRef<HTMLDivElement | null>(null);
   const [selected3DAssetId, setSelected3DAssetId] = useState<string>('');
   const [detectedComponents, setDetectedComponents] = useState<DetectedComponentInfo[]>([]);
   const [selectedComponentId, setSelectedComponentId] = useState<string | null>(null);
   const [inspectionOpen, setInspectionOpen] = useState(false);
+  const [sideMediaItem, setSideMediaItem] = useState<UnifiedMediaViewerItem | null>(null);
+  const [area2Cursor, setArea2Cursor] = useState<WorkspaceHandCursorState | null>(null);
   const [xrayMode, setXrayMode] = useState(false);
   const [explodeValue, setExplodeValue] = useState(0);
 
@@ -174,17 +184,8 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
   const [quizSubmitted, setQuizSubmitted] = useState(false);
   const [activeContentObject, setActiveContentObject] = useState<Annotation3DItem | null>(null);
   const [mediaViewerItem, setMediaViewerItem] = useState<UnifiedMediaViewerItem | null>(null);
-  const [voiceActive, setVoiceActive] = useState(false);
-  const [voiceStatus, setVoiceStatus] = useState<string | null>(null);
-  const voiceControllerRef = useRef<VoiceRecognitionController | null>(null);
 
   const trackedRef = useRef(false);
-
-  useEffect(() => {
-    return () => {
-      voiceControllerRef.current?.stop();
-    };
-  }, []);
 
   // Apply dedicated PWA manifest to <head>
   useEffect(() => {
@@ -656,151 +657,213 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
     return tabs;
   }, [sectionOrder, pubSections, populatedKeys, hasOfflineAssets]);
 
-  const handleStandaloneVoiceCommand = (match: VoiceCommandMatch) => {
-    setVoiceStatus(match.feedbackText);
-    if (!match.matched) {
-      onNotify(match.feedbackText, 'info');
-      return;
-    }
-    switch (match.action) {
-      case 'open_3d':
-        if (!hasModel3D) {
-          onNotify('Modelo 3D não foi publicado neste aplicativo.', 'info');
+  const {
+    voiceActive,
+    voiceEngineState,
+    voiceStatus,
+    instructorSpeaking,
+    instructorSubtitle,
+    voiceHelpOpen,
+    setVoiceHelpOpen,
+    toggleVoice: handleToggleVoice,
+    stopSpeakingNow,
+    speakText,
+    submitVoiceText,
+  } = useVoiceTrainingAssistant({
+    equipment: linkedEquipment,
+    viewerRef,
+    detectedComponents: filteredDetectedComponents,
+    componentsMeta: pubSections.components ? effectiveTrainingProject?.components : {},
+    selectedComponentId,
+    guidedModules: pubSections.trainingContents ? resources.guidedTrainings : [],
+    hasModel3D,
+    canAccessComponents: pubSections.components,
+    appScopeToken: getAppScopeToken(pkg.id),
+    onSelectComponent: (cid, openInsp) => {
+      if (!pubSections.components) return;
+      if (openInsp) {
+        openComponentInsideSidePanel(cid);
+      } else {
+        setSelectedComponentId(cid);
+      }
+    },
+    onOpenComponentMedia: (cid, attId) => {
+      if (!pubSections.components) return;
+      if (hasModel3D) setActiveSection('model3d');
+      openComponentInsideSidePanel(cid, {
+        attachmentId: attId,
+        autoPlayFirst: !attId,
+      });
+    },
+    onOpen3D: () => {
+      if (!hasModel3D) return;
+      setMediaViewerItem(null);
+      setActiveSection('model3d');
+    },
+    onBackTo3D: () => {
+      setMediaViewerItem(null);
+      setActiveContentObject(null);
+      setInspectionOpen(false);
+      setSideMediaItem(null);
+      setArea2Cursor(null);
+      if (hasModel3D) setActiveSection('model3d');
+      else setActiveSection('home');
+    },
+    onShowComponents: () => {
+      if (!pubSections.components) return;
+      viewerRef.current?.setComponentsDrawerOpen(true);
+    },
+    onHideComponents: () => {
+      viewerRef.current?.setComponentsDrawerOpen(false);
+    },
+    onShowInspectionPoints: () => {
+      viewerRef.current?.showInspectionPoints();
+    },
+    onChangeExplode: (val) => setExplodeValue(val),
+    onResetAll3D: () => {
+      setXrayMode(false);
+      setExplodeValue(0);
+    },
+    onOpenManual: () => {
+      const target = linkedEquipmentFiles.find((f) => f.kind === 'pdf');
+      if (target) setMediaViewerItem(target);
+      else onNotify('Nenhum manual PDF disponível neste aplicativo.', 'info');
+    },
+    onOpenDocument: () => {
+      const target = linkedEquipmentFiles.find(
+        (f) => f.kind === 'pdf' || f.kind === 'document' || f.kind === 'image'
+      );
+      if (target) setMediaViewerItem(target);
+      else onNotify('Nenhum documento disponível neste aplicativo.', 'info');
+    },
+    onOpenVideo: () => {
+      if (selectedComponentId && pubSections.components) {
+        const compMeta = effectiveTrainingProject?.components?.[selectedComponentId];
+        const compAtt = (compMeta?.attachments || []).find(
+          (a) =>
+            a.kind === 'video_operation' ||
+            a.kind === 'video_maintenance' ||
+            (a.url ? isVideoLikeUrl(a.url) : false)
+        );
+        if (compAtt) {
+          openComponentInsideSidePanel(selectedComponentId, { attachmentId: compAtt.id });
           return;
         }
-        setMediaViewerItem(null);
-        setActiveSection('model3d');
-        break;
-      case 'rotate_left':
-        if (!hasModel3D) return;
-        setActiveSection('model3d');
-        viewerRef.current?.rotateLeft();
-        break;
-      case 'rotate_right':
-        if (!hasModel3D) return;
-        setActiveSection('model3d');
-        viewerRef.current?.rotateRight();
-        break;
-      case 'view_front':
-        viewerRef.current?.applyPreset('front');
-        break;
-      case 'view_side':
-        viewerRef.current?.applyPreset('right');
-        break;
-      case 'view_rear':
-        viewerRef.current?.applyPreset('back');
-        break;
-      case 'view_top':
-        viewerRef.current?.applyPreset('top');
-        break;
-      case 'zoom_in':
-        viewerRef.current?.zoomIn();
-        break;
-      case 'zoom_out':
-        viewerRef.current?.zoomOut();
-        break;
-      case 'center':
-        viewerRef.current?.centerCamera();
-        break;
-      case 'reset':
-        setXrayMode(false);
-        setExplodeValue(0);
-        viewerRef.current?.resetAll();
-        break;
-      case 'show_components':
-        if (!pubSections.components) return;
-        viewerRef.current?.setComponentsDrawerOpen(true);
-        break;
-      case 'hide_components':
-        viewerRef.current?.setComponentsDrawerOpen(false);
-        break;
-      case 'highlight_engine':
-        viewerRef.current?.highlightPartByKeywords(['motor', 'engine', 'diesel']);
-        break;
-      case 'highlight_hydraulic_pump':
-        viewerRef.current?.highlightPartByKeywords(['bomba', 'pump', 'hidraul', 'hydraul']);
-        break;
-      case 'show_hydraulic_system':
-        viewerRef.current?.highlightPartByKeywords(['hidraul', 'hydraul', 'cilindro', 'bomba']);
-        break;
-      case 'show_electrical_system':
-        viewerRef.current?.highlightPartByKeywords(['eletr', 'electr', 'painel', 'sensor']);
-        break;
-      case 'explode':
-        setExplodeValue(0.75);
-        viewerRef.current?.setExplode(0.75);
-        break;
-      case 'reassemble':
-        setExplodeValue(0);
-        viewerRef.current?.setExplode(0);
-        break;
-      case 'show_inspection_points':
-        viewerRef.current?.showInspectionPoints();
-        break;
-      case 'open_manual': {
-        const target = linkedEquipmentFiles.find((f) => f.kind === 'pdf');
-        if (target) setMediaViewerItem(target);
-        else onNotify('Nenhum manual PDF disponível neste aplicativo.', 'info');
-        break;
       }
-      case 'open_document': {
-        const target = linkedEquipmentFiles.find(
-          (f) => f.kind === 'pdf' || f.kind === 'document' || f.kind === 'image'
-        );
-        if (target) setMediaViewerItem(target);
-        else onNotify('Nenhum documento disponível neste aplicativo.', 'info');
-        break;
+      const target = linkedEquipmentFiles.find((f) => f.kind === 'video');
+      if (target) {
+        if (target.componentId && pubSections.components && hasModel3D) {
+          setActiveSection('model3d');
+          setSelectedComponentId(target.componentId);
+          setInspectionOpen(true);
+          setSideMediaItem(target);
+        } else {
+          setMediaViewerItem(target);
+        }
+      } else {
+        onNotify('Nenhum vídeo disponível neste aplicativo.', 'info');
       }
-      case 'open_video': {
-        const target = linkedEquipmentFiles.find((f) => f.kind === 'video');
-        if (target) setMediaViewerItem(target);
-        else onNotify('Nenhum vídeo disponível neste aplicativo.', 'info');
-        break;
-      }
-      case 'open_link': {
-        const target = linkedEquipmentFiles.find((f) => f.kind === 'link');
-        if (target) setMediaViewerItem(target);
-        else onNotify('Nenhum link externo disponível neste aplicativo.', 'info');
-        break;
-      }
-      case 'back_to_3d':
-        setMediaViewerItem(null);
-        setActiveContentObject(null);
-        setInspectionOpen(false);
-        if (hasModel3D) setActiveSection('model3d');
-        else setActiveSection('home');
-        break;
-      case 'select_equipment':
-        onNotify('Este aplicativo é exclusivo do equipamento selecionado.', 'info');
-        break;
-    }
-  };
+    },
+    onOpenLink: () => {
+      const target = linkedEquipmentFiles.find((f) => f.kind === 'link');
+      if (target) setMediaViewerItem(target);
+      else onNotify('Nenhum link externo disponível neste aplicativo.', 'info');
+    },
+    onOpenTrainingStep: (moduleId, stepIdx) => {
+      setActiveStepIdx((prev) => ({ ...prev, [moduleId]: stepIdx }));
+    },
+    onNotify,
+  });
 
-  const handleToggleVoice = () => {
-    if (voiceActive) {
-      voiceControllerRef.current?.stop();
-      setVoiceActive(false);
-      setVoiceStatus('Comando de voz desativado.');
-      return;
+  const selectedComponentInfo = useMemo(() => {
+    if (selectedComponentId) {
+      const found = filteredDetectedComponents.find((c) => c.componentId === selectedComponentId);
+      if (found) return found;
+      if (pubSections.components) {
+        const meta = effectiveTrainingProject?.components?.[selectedComponentId];
+        if (meta) {
+          return {
+            componentId: selectedComponentId,
+            name: meta.name || selectedComponentId,
+            defaultSpec: meta.functionDesc || '',
+            worldCenter: [0, 0, 0] as [number, number, number],
+          };
+        }
+      }
     }
-    const ctrl = createVoiceRecognitionController({
-      speakFeedback: false,
-      onCommand: (m) => handleStandaloneVoiceCommand(m),
-      onInterim: (txt) => setVoiceStatus(`Ouvindo: "${txt}"`),
-      onStateChange: (active, status) => {
-        setVoiceActive(active);
-        setVoiceStatus(status);
+    return filteredDetectedComponents[0] || null;
+  }, [
+    filteredDetectedComponents,
+    selectedComponentId,
+    pubSections.components,
+    effectiveTrainingProject?.components,
+  ]);
+
+  const workspaceEquipment: EquipmentModel = useMemo(
+    () =>
+      linkedEquipment || {
+        id: pkg.targetId || pkg.id,
+        manufacturer: '',
+        model: pkg.shortName || pkg.appName,
+        category: '',
+        model3DType: 'excavator',
+        image: pkg.bannerImageUrl || pkg.iconUrl || '',
+        operatingWeight: '',
+        enginePower: '',
+        bucketOrPayload: '',
+        hydraulicPressure: '',
+        description: pkg.description || '',
+        updatedAt: pkg.updatedAt,
       },
-      onError: (msg) => onNotify(msg, 'error'),
-    });
-    voiceControllerRef.current = ctrl;
-    ctrl.start();
-  };
-
-  const selectedComponentInfo = useMemo(
-    () => filteredDetectedComponents.find((c) => c.componentId === selectedComponentId) || null,
-    [filteredDetectedComponents, selectedComponentId]
+    [linkedEquipment, pkg]
   );
+
+  function openComponentInsideSidePanel(
+    compId: string,
+    options?: { attachmentId?: string; autoPlayFirst?: boolean; fallbackName?: string }
+  ) {
+    if (!pubSections.components) return;
+    setSelectedComponentId(compId);
+    setInspectionOpen(true);
+
+    const meta = effectiveTrainingProject?.components?.[compId];
+    const det = filteredDetectedComponents.find((c) => c.componentId === compId);
+    const compName = meta?.name || det?.name || options?.fallbackName || compId;
+    const atts = meta?.attachments || [];
+
+    if (options?.attachmentId) {
+      const chosen = atts.find((a) => a.id === options.attachmentId);
+      if (chosen) {
+        setSideMediaItem(
+          resolveComponentAttachmentToMediaItem(chosen, compId, compName, resources.scopedContents)
+        );
+        return;
+      }
+    }
+
+    if (options?.autoPlayFirst) {
+      const preferred =
+        atts.find(
+          (a) =>
+            a.kind === 'video_operation' ||
+            a.kind === 'video_maintenance' ||
+            (a.url ? isVideoLikeUrl(a.url) : false)
+        ) || atts[0];
+      if (preferred) {
+        setSideMediaItem(
+          resolveComponentAttachmentToMediaItem(
+            preferred,
+            compId,
+            compName,
+            resources.scopedContents
+          )
+        );
+        return;
+      }
+    }
+
+    setSideMediaItem((prev) => (prev && prev.componentId === compId ? prev : null));
+  }
 
   const handleSaveComponentMetadata = async (nextMeta: Component3DMetadata) => {
     if (!linkedEquipment || !isPreviewMode) return;
@@ -1807,6 +1870,57 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
                   <RotateCcw className="w-3.5 h-3.5" />
                   Restaurar
                 </button>
+                <button
+                  type="button"
+                  onClick={handleToggleVoice}
+                  className={`min-h-[44px] px-3 py-1.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer border ${
+                    voiceEngineState === 'error'
+                      ? 'bg-red-600 text-white border-red-400'
+                      : instructorSpeaking || voiceEngineState === 'speaking'
+                      ? 'bg-amber-400 text-[#101B2D] border-amber-300'
+                      : voiceEngineState === 'processing'
+                      ? 'bg-sky-500 text-white border-sky-400'
+                      : voiceActive || voiceEngineState === 'listening'
+                      ? 'bg-emerald-600 text-white border-emerald-400'
+                      : 'bg-slate-100 dark:bg-[#1B2738] text-slate-700 dark:text-[#E9EDF2] border-slate-200 dark:border-[#2A394E]'
+                  }`}
+                >
+                  {instructorSpeaking || voiceEngineState === 'speaking' ? (
+                    <Volume2 className="w-3.5 h-3.5" />
+                  ) : voiceActive ? (
+                    <Mic className="w-3.5 h-3.5" />
+                  ) : (
+                    <MicOff className="w-3.5 h-3.5" />
+                  )}
+                  {instructorSpeaking || voiceEngineState === 'speaking'
+                    ? 'Instrutor falando'
+                    : voiceEngineState === 'processing'
+                    ? 'Processando...'
+                    : voiceEngineState === 'error'
+                    ? 'Erro Voz'
+                    : voiceActive
+                    ? 'Ouvindo...'
+                    : 'Voz'}
+                </button>
+                {instructorSpeaking && (
+                  <button
+                    type="button"
+                    onClick={() => stopSpeakingNow()}
+                    className="min-h-[44px] px-3 py-1.5 rounded-xl bg-red-600 text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <VolumeX className="w-3.5 h-3.5" />
+                    Parar
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setVoiceHelpOpen(true)}
+                  aria-label="Comandos de voz disponíveis"
+                  className="min-h-[44px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-[#2A394E] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <HelpCircle className="w-3.5 h-3.5 text-[#F28C28]" />
+                  Ajuda Voz
+                </button>
               </div>
             </div>
 
@@ -1843,80 +1957,156 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
               </div>
             )}
 
-            <div className="rounded-2xl overflow-hidden border border-slate-200 dark:border-[#2A394E]">
-              <ErrorBoundary
-                compact
-                fallbackTitle="Erro no Visualizador 3D do App"
-                fallbackDescription="Ocorreu uma falha gráfica no módulo 3D deste dispositivo. Toque em Tentar Novamente."
-              >
-                <Equipment3DViewer
-                  viewerRef={viewerRef}
-                  modelType={linkedEquipment?.model3DType || 'excavator'}
-                  modelName={linkedEquipment?.model || pkg.shortName}
-                  manufacturer={linkedEquipment?.manufacturer || ''}
-                  activeAsset={active3DAsset}
-                  emptyScene={!active3DAsset}
-                  scene3DImages={linkedEquipment?.scene3DImages}
-                  componentsMeta={pubSections.components ? effectiveTrainingProject?.components : {}}
-                  annotations={pubSections.components ? effectiveTrainingProject?.annotations : []}
-                  faultMarkers={pubSections.trainingContents ? effectiveTrainingProject?.faultSimulations : []}
-                  selectedComponentId={selectedComponentId}
-                  selectedAnnotationId={activeContentObject?.id || null}
-                  xrayMode={xrayMode}
-                  workspaceMode={effectiveWorkspaceMode}
-                  deviceMode={deviceMode}
-                  activeAppId={pkg.id}
-                  offlineCachedIds={cached3DAssetIds}
-                  onAssetCachedOffline={(assetId) => {
-                    setCached3DAssetIds((prev) => {
-                      const next = new Set(prev);
-                      next.add(assetId);
-                      return next;
-                    });
-                  }}
-                  interactionSettings={
-                    effectiveTrainingProject?.interactionSettings || DEFAULT_INTERACTION_SETTINGS
-                  }
-                  onComponentsDetected={setDetectedComponents}
-                  onSelectComponent={(compId) => {
-                    if (!pubSections.components) return;
-                    setSelectedComponentId(compId);
-                    setInspectionOpen(true);
-                  }}
-                  onSelectAnnotation={(ann) => {
-                    if (!pubSections.components) return;
-                    setActiveContentObject(ann);
-                  }}
-                  onRequestCloseContentWindow={() => setActiveContentObject(null)}
-                  onOpenInspectionForSelected={() => {
-                    if (pubSections.components) setInspectionOpen(true);
-                  }}
-                  onToggleXrayExternal={() => setXrayMode((v) => !v)}
-                  onExplodeChangeExternal={setExplodeValue}
-                  onToggleVoice={handleToggleVoice}
-                  voiceActive={voiceActive}
-                  voiceStatus={voiceStatus}
-                  linkedEquipmentFiles={linkedEquipmentFiles}
-                  onOpenMediaItem={(item) => setMediaViewerItem(item)}
-                  onRequestComponentFiles={(compId) => {
-                    if (!pubSections.components) return;
-                    setSelectedComponentId(compId);
-                    const compMatch = linkedEquipmentFiles.find((f) => f.componentId === compId);
-                    if (compMatch) {
-                      setMediaViewerItem(compMatch);
-                    } else {
-                      setInspectionOpen(true);
+            <Interactive3DWorkspace
+              equipment={workspaceEquipment}
+              selectedComponent={selectedComponentInfo}
+              allComponents={filteredDetectedComponents}
+              componentsMeta={pubSections.components ? effectiveTrainingProject?.components || {} : {}}
+              panelOpen={Boolean(pubSections.components && inspectionOpen && linkedEquipment)}
+              activeMediaItem={sideMediaItem}
+              onSelectMediaItem={setSideMediaItem}
+              onSelectComponent={(cid) => openComponentInsideSidePanel(cid)}
+              onSaveComponentMeta={handleSaveComponentMetadata}
+              onClosePanel={() => {
+                setInspectionOpen(false);
+                setSideMediaItem(null);
+                setArea2Cursor(null);
+              }}
+              libraryContents={resources.scopedContents}
+              canEdit={effectiveWorkspaceMode === 'instructor' && isPreviewMode}
+              appId={pkg.id}
+              appScopeToken={getAppScopeToken(pkg.id)}
+              onHighlightComponent={(cid) => viewerRef.current?.focusComponentById(cid)}
+              onSpeakText={(txt) =>
+                speakText(txt, { language: 'pt-BR', interrupt: true, force: true })
+              }
+              onNotify={onNotify}
+              workspaceRef={splitWorkspaceRef}
+              area2Cursor={area2Cursor}
+            >
+              {({ splitOpen }) => (
+                <ErrorBoundary
+                  compact
+                  fallbackTitle="Erro no Visualizador 3D do App"
+                  fallbackDescription="Ocorreu uma falha gráfica no módulo 3D deste dispositivo. Toque em Tentar Novamente."
+                >
+                  <Equipment3DViewer
+                    viewerRef={viewerRef}
+                    fillParent={splitOpen}
+                    gestureWorkspaceRef={splitOpen ? splitWorkspaceRef : undefined}
+                    onWorkspaceArea2Cursor={setArea2Cursor}
+                    modelType={linkedEquipment?.model3DType || 'excavator'}
+                    modelName={linkedEquipment?.model || pkg.shortName}
+                    manufacturer={linkedEquipment?.manufacturer || ''}
+                    activeAsset={active3DAsset}
+                    emptyScene={!active3DAsset}
+                    scene3DImages={linkedEquipment?.scene3DImages}
+                    componentsMeta={pubSections.components ? effectiveTrainingProject?.components : {}}
+                    annotations={pubSections.components ? effectiveTrainingProject?.annotations : []}
+                    faultMarkers={
+                      pubSections.trainingContents ? effectiveTrainingProject?.faultSimulations : []
                     }
-                  }}
-                  onNotify={onNotify}
-                />
-              </ErrorBoundary>
-            </div>
+                    selectedComponentId={selectedComponentId}
+                    selectedAnnotationId={activeContentObject?.id || null}
+                    xrayMode={xrayMode}
+                    workspaceMode={effectiveWorkspaceMode}
+                    deviceMode={deviceMode}
+                    activeAppId={pkg.id}
+                    offlineCachedIds={cached3DAssetIds}
+                    onAssetCachedOffline={(assetId) => {
+                      setCached3DAssetIds((prev) => {
+                        const next = new Set(prev);
+                        next.add(assetId);
+                        return next;
+                      });
+                    }}
+                    interactionSettings={
+                      effectiveTrainingProject?.interactionSettings || DEFAULT_INTERACTION_SETTINGS
+                    }
+                    onComponentsDetected={setDetectedComponents}
+                    onSelectComponent={(compId) => {
+                      openComponentInsideSidePanel(compId);
+                    }}
+                    onSelectAnnotation={(ann) => {
+                      if (!pubSections.components) return;
+                      if (ann.componentId) {
+                        const firstAtt = ann.attachments?.[0];
+                        if (firstAtt && (firstAtt.url || firstAtt.dataUrl)) {
+                          openComponentInsideSidePanel(ann.componentId, {
+                            fallbackName: ann.componentName || ann.name || ann.text,
+                          });
+                          setSideMediaItem({
+                            id: firstAtt.id,
+                            title: firstAtt.title,
+                            kind:
+                              firstAtt.kind === 'pdf'
+                                ? 'pdf'
+                                : firstAtt.kind === 'image'
+                                ? 'image'
+                                : firstAtt.kind === 'video_operation' ||
+                                  firstAtt.kind === 'video_maintenance'
+                                ? 'video'
+                                : 'link',
+                            url: firstAtt.url,
+                            dataUrl: firstAtt.dataUrl,
+                            mimeType: firstAtt.mimeType,
+                            description: firstAtt.description,
+                            componentId: ann.componentId,
+                            sourceLabel: ann.text || ann.name || 'Objeto 3D',
+                          });
+                        } else {
+                          openComponentInsideSidePanel(ann.componentId, {
+                            autoPlayFirst: true,
+                            fallbackName: ann.componentName || ann.name || ann.text,
+                          });
+                        }
+                      } else {
+                        setActiveContentObject(ann);
+                      }
+                    }}
+                    onRequestCloseContentWindow={() => setActiveContentObject(null)}
+                    onOpenInspectionForSelected={() => {
+                      if (!pubSections.components) return;
+                      if (selectedComponentId) {
+                        openComponentInsideSidePanel(selectedComponentId);
+                      } else {
+                        setInspectionOpen(true);
+                      }
+                    }}
+                    onToggleXrayExternal={() => setXrayMode((v) => !v)}
+                    onExplodeChangeExternal={setExplodeValue}
+                    onToggleVoice={handleToggleVoice}
+                    voiceActive={voiceActive}
+                    voiceEngineState={voiceEngineState}
+                    voiceStatus={voiceStatus}
+                    instructorSpeaking={instructorSpeaking}
+                    instructorSubtitle={instructorSubtitle}
+                    onStopSpeaking={() => stopSpeakingNow()}
+                    onHelpVoice={() => setVoiceHelpOpen(true)}
+                    onManualVoiceTranscript={(txt) => submitVoiceText(txt)}
+                    linkedEquipmentFiles={linkedEquipmentFiles}
+                    onOpenMediaItem={(item) => {
+                      if (item.componentId && pubSections.components) {
+                        setSelectedComponentId(item.componentId);
+                        setInspectionOpen(true);
+                        setSideMediaItem(item);
+                      } else {
+                        setMediaViewerItem(item);
+                      }
+                    }}
+                    onRequestComponentFiles={(compId) => {
+                      openComponentInsideSidePanel(compId, { autoPlayFirst: true });
+                    }}
+                    onNotify={onNotify}
+                  />
+                </ErrorBoundary>
+              )}
+            </Interactive3DWorkspace>
 
             {pubSections.components && filteredDetectedComponents.length > 0 && (
               <div className="bg-white dark:bg-[#131E2E] rounded-2xl border border-slate-200 dark:border-[#2A394E] p-4 space-y-2.5">
                 <p className="text-xs font-bold text-slate-600 dark:text-[#9FB0C7]">
-                  Toque em uma peça publicada para focar no 3D:
+                  Toque em uma peça publicada para focar no 3D e abrir conteúdos ao lado:
                 </p>
                 <div className="flex flex-wrap gap-2">
                   {filteredDetectedComponents.map((comp) => (
@@ -1924,9 +2114,8 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
                       key={comp.componentId}
                       type="button"
                       onClick={() => {
-                        setSelectedComponentId(comp.componentId);
+                        openComponentInsideSidePanel(comp.componentId);
                         viewerRef.current?.focusComponentById(comp.componentId);
-                        setInspectionOpen(true);
                       }}
                       className={`min-h-[44px] px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer border ${
                         selectedComponentId === comp.componentId
@@ -1968,7 +2157,7 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
                       <button
                         type="button"
                         onClick={() => {
-                          setSelectedComponentId(comp.componentId);
+                          openComponentInsideSidePanel(comp.componentId, { autoPlayFirst: true });
                           setActiveSection('model3d');
                           setTimeout(() => {
                             viewerRef.current?.focusComponentById(comp.componentId);
@@ -2211,6 +2400,23 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
                                 className="min-h-[40px] px-3 rounded-lg bg-[#F28C28] text-[#101B2D] text-xs font-bold cursor-pointer"
                               >
                                 Ver no 3D
+                              </button>
+                            )}
+                            {(step.narrationText || step.instruction) && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  speakText(step.narrationText || step.instruction, {
+                                    language: 'pt-BR',
+                                    interrupt: true,
+                                    force: true,
+                                    rememberAsInstruction: true,
+                                  })
+                                }
+                                className="min-h-[40px] px-3 rounded-lg bg-slate-200 dark:bg-[#202A36] text-[#101B2D] dark:text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Volume2 className="w-3.5 h-3.5 text-[#F28C28]" />
+                                Ouvir
                               </button>
                             )}
                           </div>
@@ -2532,20 +2738,6 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
         </nav>
       )}
 
-      {/* Component 3D Technical Inspection Drawer */}
-      {pubSections.components && inspectionOpen && selectedComponentInfo && (
-        <ComponentInspectionDrawer
-          component={selectedComponentInfo}
-          metadata={effectiveTrainingProject?.components?.[selectedComponentInfo.componentId]}
-          workspaceMode={effectiveWorkspaceMode}
-          libraryContents={resources.scopedContents}
-          onClose={() => setInspectionOpen(false)}
-          onOpenMediaItem={(item) => setMediaViewerItem(item)}
-          onSaveMetadata={handleSaveComponentMetadata}
-          onNotify={onNotify}
-        />
-      )}
-
       {/* Interactive 3D Object Content Modal */}
       {pubSections.components && (
         <InteractiveObjectContentModal
@@ -2654,6 +2846,19 @@ export const StandaloneMobileAppView: React.FC<StandaloneMobileAppViewProps> = (
           </div>
         </div>
       )}
+
+      <VoiceCommandsHelpPanel
+        open={voiceHelpOpen}
+        onClose={() => setVoiceHelpOpen(false)}
+        voiceActive={voiceActive}
+        voiceEngineState={voiceEngineState}
+        voiceStatus={voiceStatus}
+        instructorSpeaking={instructorSpeaking}
+        instructorSubtitle={instructorSubtitle}
+        onToggleVoice={handleToggleVoice}
+        onStopSpeaking={() => stopSpeakingNow()}
+        onSubmitCommandText={(txt) => submitVoiceText(txt)}
+      />
     </div>
   );
 };

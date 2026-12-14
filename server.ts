@@ -3966,6 +3966,235 @@ export function createApiApp(): express.Express {
     }
   });
 
+  app.post('/api/ai/instructor-ask', aiEndpointLimiter.middleware, async (req, res) => {
+    try {
+      const user = resolveRequestUser(req);
+      const appTokenRaw =
+        (typeof req.query.appToken === 'string' ? req.query.appToken.trim() : '') ||
+        String(req.header('x-app-scope-token') || '').trim();
+
+      let authorized = Boolean(user);
+      if (!authorized && appTokenRaw) {
+        const scopePayload = verifyAppScopeToken(appTokenRaw);
+        if (scopePayload) {
+          const store = ensureStore();
+          const appRec = store.apps.find((a) => String(a.id || '') === scopePayload.appId);
+          if (appRec && isAppLive(appRec)) {
+            authorized = true;
+          }
+        }
+      }
+
+      if (!authorized) {
+        res.status(401).json({
+          error: 'Sessão administrativa ou token de aplicativo publicado necessário para consultar o instrutor IA.',
+          code: 'AUTH_REQUIRED',
+        });
+        return;
+      }
+
+      const body = stripDangerousKeys(req.body || {}) as {
+        question?: string;
+        language?: string;
+        equipment?: {
+          manufacturer?: string;
+          model?: string;
+          category?: string;
+          description?: string;
+          operatingWeight?: string;
+          enginePower?: string;
+          hydraulicPressure?: string;
+          subsystems?: Record<string, string>;
+        };
+        selectedComponent?: {
+          componentId?: string;
+          name?: string;
+          technicalCode?: string;
+          functionDesc?: string;
+          locationDesc?: string;
+          operationDesc?: string;
+          characteristics?: string;
+          possibleFailures?: string;
+          inspectionProcedures?: string;
+          attachments?: Array<{
+            id?: string;
+            title?: string;
+            kind?: string;
+            url?: string;
+            description?: string;
+          }>;
+        } | null;
+        components?: Array<{
+          componentId?: string;
+          name?: string;
+          technicalCode?: string;
+          functionDesc?: string;
+          locationDesc?: string;
+          operationDesc?: string;
+          attachments?: Array<{
+            id?: string;
+            title?: string;
+            kind?: string;
+            url?: string;
+            description?: string;
+          }>;
+        }>;
+        activeTrainingStep?: {
+          title?: string;
+          instruction?: string;
+          inspectionPoints?: string;
+          componentName?: string;
+        } | null;
+      };
+
+      const question = typeof body.question === 'string' ? body.question.trim().slice(0, 800) : '';
+      if (!question) {
+        res.status(400).json({ error: 'Informe a pergunta para o instrutor IA.' });
+        return;
+      }
+
+      const lang = body.language === 'en' ? 'en' : 'pt-BR';
+      const eqInfo = body.equipment || {};
+      const componentsList = Array.isArray(body.components) ? body.components.slice(0, 40) : [];
+
+      const systemInstruction = [
+        'Você é o Instrutor Técnico de Mineração do sistema Lion Mining Training.',
+        lang === 'en'
+          ? 'Answer in clear, natural English suitable for spoken audio (2 to 4 concise sentences, no markdown bullets or asterisks).'
+          : 'Responda em português brasileiro claro e natural, adequado para narração por voz (2 a 4 frases objetivas, sem asteriscos, listas markdown ou códigos técnicos desnecessários).',
+        'REGRA CRÍTICA: Use apenas os dados reais cadastrados do equipamento, componentes e seus anexos (attachments) fornecidos no contexto.',
+        'Nunca invente especificações numéricas, pressões, potências, códigos ou URLs/vídeos que não estejam em attachments.',
+        'Se um dado técnico específico ou vídeo não estiver cadastrado, diga claramente que não foi cadastrado pelo instrutor.',
+        'Quando o aluno perguntar onde fica ou pedir explicação sobre um componente listado, preencha targetComponentId com o componentId exato, explique com base nos dados reais e mencione se houver vídeo/manual cadastrado em attachments.',
+        'Quando o aluno pedir para assistir ao vídeo ou abrir um manual/link/conteúdo de um componente (ex: "Quero assistir ao vídeo deste componente"), e houver item correspondente em attachments, preencha suggestedAction como "open_content", targetAttachmentId com o id exato do anexo e targetComponentId com o componentId.',
+      ].join('\n');
+
+      const promptPayload = JSON.stringify(
+        {
+          question,
+          equipment: eqInfo,
+          selectedComponent: body.selectedComponent || null,
+          activeTrainingStep: body.activeTrainingStep || null,
+          availableComponents: componentsList,
+        },
+        null,
+        2
+      );
+
+      const ai = getGenAIClient();
+      const response = await withGeminiRetryAndTimeout(
+        () =>
+          ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: promptPayload,
+            config: {
+              systemInstruction,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  answer: {
+                    type: Type.STRING,
+                    description: 'Resposta falada clara e objetiva para o aluno.',
+                  },
+                  targetComponentId: {
+                    type: Type.STRING,
+                    description: 'componentId exato de availableComponents caso a pergunta se refira a um componente específico, ou string vazia.',
+                  },
+                  targetAttachmentId: {
+                    type: Type.STRING,
+                    description: 'id exato de um item em attachments do componente selecionado/alvo para abrir ou recomendar, ou string vazia.',
+                  },
+                  suggestedAction: {
+                    type: Type.STRING,
+                    description: 'Uma de: none, highlight_component, show_inspection, open_content, rotate_start, rotate_stop, zoom_in, zoom_out',
+                  },
+                },
+              },
+            },
+          }),
+        { maxRetries: 1, timeoutMs: 25_000 }
+      );
+
+      const rawText = (response.text ?? '').trim();
+      if (!rawText) {
+        res.status(502).json({
+          error: 'O instrutor IA não retornou resposta para esta pergunta.',
+          code: 'EMPTY_MODEL_RESPONSE',
+        });
+        return;
+      }
+
+      let parsed: {
+        answer?: string;
+        targetComponentId?: string;
+        targetAttachmentId?: string;
+        suggestedAction?: string;
+      } = {};
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = { answer: rawText, targetComponentId: '', targetAttachmentId: '', suggestedAction: 'none' };
+      }
+
+      const validActions = new Set([
+        'none',
+        'highlight_component',
+        'show_inspection',
+        'open_content',
+        'rotate_start',
+        'rotate_stop',
+        'zoom_in',
+        'zoom_out',
+      ]);
+
+      const targetComponentId =
+        typeof parsed.targetComponentId === 'string' &&
+        componentsList.some((c) => String(c.componentId || '') === parsed.targetComponentId)
+          ? parsed.targetComponentId
+          : '';
+
+      const targetComponentObj =
+        (targetComponentId &&
+          componentsList.find((c) => String(c.componentId || '') === targetComponentId)) ||
+        body.selectedComponent ||
+        null;
+      const targetAttachments = Array.isArray(targetComponentObj?.attachments)
+        ? targetComponentObj.attachments
+        : [];
+      const targetAttachmentId =
+        typeof parsed.targetAttachmentId === 'string' &&
+        targetAttachments.some((a) => String(a.id || '') === parsed.targetAttachmentId)
+          ? parsed.targetAttachmentId
+          : '';
+
+      res.json({
+        ok: true,
+        answer:
+          typeof parsed.answer === 'string' && parsed.answer.trim()
+            ? parsed.answer.trim()
+            : 'Não encontrei detalhes suficientes para responder. Pode reformular sua pergunta?',
+        targetComponentId,
+        targetAttachmentId,
+        suggestedAction:
+          typeof parsed.suggestedAction === 'string' && validActions.has(parsed.suggestedAction)
+            ? parsed.suggestedAction
+            : targetAttachmentId
+            ? 'open_content'
+            : targetComponentId
+            ? 'highlight_component'
+            : 'none',
+      });
+    } catch (error) {
+      const classified = classifyGeminiError(error);
+      res.status(classified.status).json({
+        error: classified.message,
+        code: classified.code,
+      });
+    }
+  });
+
   return app;
 }
 

@@ -29,16 +29,21 @@ import {
   FileText,
   FolderOpen,
   Hand,
+  HelpCircle,
   Link2,
   Mic,
   MicOff,
+  Sparkles,
   SwitchCamera,
   Trash2,
   Upload,
   Video,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import { Component3DMetadata, UnifiedMediaViewerItem } from '../types/mining';
 import { DetectedComponentInfo } from './ComponentInspectionDrawer';
+import { VoiceEngineState } from '../services/voiceCommandService';
 import {
   buildComponentTechnicalSummary,
   CameraPresetId,
@@ -123,8 +128,14 @@ interface Mobile3DHudProps {
   onImport3DFile?: (file: File) => void;
   onRemoveCurrentModel?: () => void;
   voiceActive?: boolean;
+  voiceEngineState?: VoiceEngineState;
   voiceStatus?: string | null;
+  instructorSpeaking?: boolean;
+  instructorSubtitle?: string | null;
   onToggleVoice?: () => void;
+  onStopSpeaking?: () => void;
+  onHelpVoice?: () => void;
+  onManualVoiceTranscript?: (text: string) => void;
   gesturesActive?: boolean;
   gesturesPaused?: boolean;
   onToggleGestures?: () => void;
@@ -188,8 +199,14 @@ export const Mobile3DHud: React.FC<Mobile3DHudProps> = ({
   onImport3DFile,
   onRemoveCurrentModel,
   voiceActive = false,
+  voiceEngineState = 'idle',
   voiceStatus = null,
+  instructorSpeaking = false,
+  instructorSubtitle = null,
   onToggleVoice,
+  onStopSpeaking,
+  onHelpVoice,
+  onManualVoiceTranscript: _onManualVoiceTranscript,
   gesturesActive = false,
   gesturesPaused = false,
   onToggleGestures,
@@ -988,6 +1005,7 @@ export const Mobile3DHud: React.FC<Mobile3DHudProps> = ({
     label: string;
     icon: React.ComponentType<{ className?: string }>;
     isActive?: boolean;
+    customTone?: string;
     onPress: () => void;
   }> = [
     {
@@ -1006,9 +1024,36 @@ export const Mobile3DHud: React.FC<Mobile3DHudProps> = ({
     },
     {
       id: 'voice',
-      label: 'Voz',
-      icon: voiceActive ? Mic : MicOff,
-      isActive: voiceActive,
+      label: instructorSpeaking || voiceEngineState === 'speaking'
+        ? 'Falando'
+        : voiceEngineState === 'processing'
+        ? 'IA...'
+        : voiceEngineState === 'error'
+        ? 'Erro'
+        : voiceActive
+        ? 'Ouvindo'
+        : 'Voz',
+      icon:
+        instructorSpeaking || voiceEngineState === 'speaking'
+          ? Volume2
+          : voiceEngineState === 'processing'
+          ? Sparkles
+          : voiceEngineState === 'error'
+          ? AlertTriangle
+          : voiceActive
+          ? Mic
+          : MicOff,
+      isActive: voiceActive || instructorSpeaking || voiceEngineState === 'processing',
+      customTone:
+        voiceEngineState === 'error'
+          ? 'bg-red-600 text-white'
+          : instructorSpeaking || voiceEngineState === 'speaking'
+          ? 'bg-amber-400 text-[#101B2D]'
+          : voiceEngineState === 'processing'
+          ? 'bg-sky-400 text-[#101B2D]'
+          : voiceActive || voiceEngineState === 'listening'
+          ? 'bg-emerald-500 text-[#101B2D]'
+          : undefined,
       onPress: () => onToggleVoice?.(),
     },
     {
@@ -1026,6 +1071,89 @@ export const Mobile3DHud: React.FC<Mobile3DHudProps> = ({
       onPress: () => handleTabPress('components'),
     },
   ];
+
+  const showVoiceHudStrip = Boolean(
+    voiceActive || voiceStatus || instructorSpeaking || instructorSubtitle
+  );
+
+  const renderVoiceStatusBanner = () => {
+    if (!showVoiceHudStrip) return null;
+    const isSpeakingState = instructorSpeaking || voiceEngineState === 'speaking';
+    const isErrorState = voiceEngineState === 'error';
+    const isProcessingState = voiceEngineState === 'processing';
+    const isListeningState = voiceActive || voiceEngineState === 'listening';
+
+    return (
+      <div
+        role="status"
+        aria-live="polite"
+        className={`pointer-events-auto rounded-xl bg-[#101B2D]/95 border px-3 py-2 text-white shadow-xl space-y-1 ${
+          isErrorState
+            ? 'border-red-500/80'
+            : isSpeakingState
+            ? 'border-amber-400/80'
+            : isProcessingState
+            ? 'border-sky-400/80'
+            : isListeningState
+            ? 'border-emerald-400/80'
+            : 'border-white/20'
+        }`}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 min-w-0">
+            {isSpeakingState ? (
+              <Volume2 className="w-4 h-4 text-amber-400 shrink-0" />
+            ) : isErrorState ? (
+              <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+            ) : isProcessingState ? (
+              <Sparkles className="w-4 h-4 text-sky-400 shrink-0" />
+            ) : isListeningState ? (
+              <Mic className="w-4 h-4 text-emerald-400 shrink-0" />
+            ) : (
+              <MicOff className="w-4 h-4 text-slate-400 shrink-0" />
+            )}
+            <span className="text-[11px] font-bold truncate">
+              {isSpeakingState
+                ? 'Instrutor falando'
+                : voiceStatus ||
+                  (isListeningState
+                    ? 'Estou ouvindo...'
+                    : isProcessingState
+                    ? 'Processando sua pergunta...'
+                    : 'Comando de voz desativado.')}
+            </span>
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            {isSpeakingState && onStopSpeaking && (
+              <button
+                type="button"
+                onClick={onStopSpeaking}
+                className="min-h-[36px] px-2.5 rounded-lg bg-red-600 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+              >
+                <VolumeX className="w-3.5 h-3.5" />
+                <span>Parar</span>
+              </button>
+            )}
+            {onHelpVoice && (
+              <button
+                type="button"
+                onClick={onHelpVoice}
+                aria-label="Ajuda de comandos de voz"
+                className="min-h-[36px] min-w-[36px] px-2 rounded-lg bg-[#1B2738] text-slate-200 text-[11px] font-semibold inline-flex items-center justify-center cursor-pointer"
+              >
+                <HelpCircle className="w-3.5 h-3.5 text-[#F28C28]" />
+              </button>
+            )}
+          </div>
+        </div>
+        {instructorSubtitle && (
+          <p className="text-[11px] text-slate-200 leading-snug line-clamp-2">
+            {instructorSubtitle}
+          </p>
+        )}
+      </div>
+    );
+  };
 
   const activeTabTitleMap: Record<Mobile3DTabId, string> = {
     library: 'Biblioteca 3D',
@@ -1112,6 +1240,13 @@ export const Mobile3DHud: React.FC<Mobile3DHudProps> = ({
           </div>
         )}
 
+        {/* Landscape Voice Status Banner (top-left below title) */}
+        {showVoiceHudStrip && (
+          <div className="pointer-events-none absolute top-14 left-3 z-20 max-w-xs">
+            {renderVoiceStatusBanner()}
+          </div>
+        )}
+
         {/* Right Side Panel in Landscape (leaves full 3D vertical height!) */}
         <div
           className="pointer-events-none absolute top-14 bottom-2 right-2 z-20 flex items-end gap-2 max-w-[92vw]"
@@ -1152,7 +1287,9 @@ export const Mobile3DHud: React.FC<Mobile3DHudProps> = ({
                   type="button"
                   onClick={item.onPress}
                   className={`min-h-[48px] min-w-[56px] px-1.5 py-1 rounded-xl flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold cursor-pointer ${
-                    item.isActive
+                    item.customTone
+                      ? item.customTone
+                      : item.isActive
                       ? 'bg-[#F28C28] text-[#101B2D]'
                       : 'text-slate-200 hover:bg-[#1B2738]'
                   }`}
@@ -1252,6 +1389,13 @@ export const Mobile3DHud: React.FC<Mobile3DHudProps> = ({
         </div>
       )}
 
+      {/* Portrait Voice Status & Live Subtitles Banner above Bottom Sheet */}
+      {showVoiceHudStrip && (
+        <div className="pointer-events-none px-2.5 pb-1.5 z-20 shrink-0">
+          {renderVoiceStatusBanner()}
+        </div>
+      )}
+
       {/* Collapsible Bottom Drawer + Dedicated 5-Item 3D Menu */}
       <div
         className="pointer-events-none shrink-0 z-20 w-full bg-[#101B2D] border-t border-white/15"
@@ -1291,7 +1435,9 @@ export const Mobile3DHud: React.FC<Mobile3DHudProps> = ({
                 type="button"
                 onClick={item.onPress}
                 className={`min-h-[48px] min-w-[48px] px-1 py-1 rounded-xl flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold cursor-pointer transition-colors ${
-                  item.isActive
+                  item.customTone
+                    ? item.customTone
+                    : item.isActive
                     ? 'bg-[#F28C28] text-[#101B2D]'
                     : 'text-slate-200 hover:bg-[#1B2738]'
                 }`}

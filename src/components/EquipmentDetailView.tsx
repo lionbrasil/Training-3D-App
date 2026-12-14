@@ -22,6 +22,7 @@ import {
   FolderOpen,
   GraduationCap,
   Hand,
+  HelpCircle,
   Image as ImageIcon,
   Layers,
   Link2,
@@ -41,6 +42,8 @@ import {
   Upload,
   UserCheck,
   Video,
+  Volume2,
+  VolumeX,
   Wrench,
   X,
 } from 'lucide-react';
@@ -78,7 +81,6 @@ import {
   loadScopedAppsLocal,
 } from '../services/scopedAppService';
 import {
-  ComponentInspectionDrawer,
   DetectedComponentInfo,
 } from './ComponentInspectionDrawer';
 import { StudioPanelTab, TrainingStudioPanels } from './TrainingStudioPanels';
@@ -110,12 +112,17 @@ import {
   toEquipmentModel3DAsset,
   uploadAndRegisterLibraryModel3D,
 } from '../services/model3dLibraryService';
+import { normalizeVoiceText } from '../services/voiceCommandService';
+import { useVoiceTrainingAssistant } from '../hooks/useVoiceTrainingAssistant';
+import { VoiceCommandsHelpPanel } from './VoiceCommandsHelpPanel';
 import {
-  createVoiceRecognitionController,
-  normalizeVoiceText,
-  VoiceCommandMatch,
-  VoiceRecognitionController,
-} from '../services/voiceCommandService';
+  Interactive3DWorkspace,
+  WorkspaceHandCursorState,
+} from './Interactive3DWorkspace';
+import {
+  isVideoLikeUrl,
+  resolveComponentAttachmentToMediaItem,
+} from '../utils/mediaEmbedUtils';
 
 interface EquipmentDetailViewProps {
   equipment: EquipmentModel;
@@ -247,6 +254,7 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
   onToggleFavorite,
 }) => {
   const viewerRef = useRef<Equipment3DViewerHandle | null>(null);
+  const splitWorkspaceRef = useRef<HTMLDivElement | null>(null);
   const [offline3DCachedIds, setOffline3DCachedIds] = useState<Set<string>>(() => new Set());
   const [filterTab, setFilterTab] = useState<'all' | 'manuals' | 'videos' | 'diag' | 'hidraulica'>('all');
   const [viewMode, setViewMode] = useState<'3d' | 'photo'>('3d');
@@ -319,9 +327,8 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
   const [libraryModalOpen, setLibraryModalOpen] = useState(false);
   const [libraryModels, setLibraryModels] = useState<LibraryModel3DRecord[]>([]);
   const [mediaViewerItem, setMediaViewerItem] = useState<UnifiedMediaViewerItem | null>(null);
-  const [voiceActive, setVoiceActive] = useState(false);
-  const [voiceStatus, setVoiceStatus] = useState<string | null>(null);
-  const voiceControllerRef = useRef<VoiceRecognitionController | null>(null);
+  const [sideMediaItem, setSideMediaItem] = useState<UnifiedMediaViewerItem | null>(null);
+  const [area2Cursor, setArea2Cursor] = useState<WorkspaceHandCursorState | null>(null);
 
   useEffect(() => {
     if (!canUseInstructorMode) {
@@ -335,6 +342,8 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
     setSelected3DHint(null);
     setSelectedComponentId(null);
     setInspectionOpen(false);
+    setSideMediaItem(null);
+    setArea2Cursor(null);
     setXrayMode(false);
     setExplodeValue(0);
     setSelectedAnnotationId(null);
@@ -369,12 +378,6 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
       active = false;
     };
   }, [equipment.id, equipment.model3DAssets?.length]);
-
-  useEffect(() => {
-    return () => {
-      voiceControllerRef.current?.stop();
-    };
-  }, []);
 
   useEffect(() => {
     if (!pendingAction3D || viewMode !== '3d') return;
@@ -676,13 +679,63 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
     [trainingProject.scenarios, trainingProject.activeScenarioId]
   );
 
-  const selectedComponentInfo = useMemo(
-    () =>
-      detectedComponents.find((c) => c.componentId === selectedComponentId) ||
-      detectedComponents[0] ||
-      null,
-    [detectedComponents, selectedComponentId]
-  );
+  const selectedComponentInfo = useMemo(() => {
+    if (selectedComponentId) {
+      const found = detectedComponents.find((c) => c.componentId === selectedComponentId);
+      if (found) return found;
+      const meta = trainingProject.components[selectedComponentId];
+      if (meta) {
+        return {
+          componentId: selectedComponentId,
+          name: meta.name || selectedComponentId,
+          defaultSpec: meta.functionDesc || '',
+          worldCenter: [0, 0, 0] as [number, number, number],
+        };
+      }
+    }
+    return detectedComponents[0] || null;
+  }, [detectedComponents, selectedComponentId, trainingProject.components]);
+
+  const openComponentInsideSidePanel = (
+    compId: string,
+    options?: { attachmentId?: string; autoPlayFirst?: boolean; fallbackName?: string }
+  ) => {
+    setSelectedComponentId(compId);
+    const det = detectedComponents.find((c) => c.componentId === compId);
+    const meta = trainingProject.components[compId];
+    const compName = meta?.name || det?.name || options?.fallbackName || compId;
+    setSelected3DHint(compName);
+    setInspectionOpen(true);
+
+    const atts = meta?.attachments || [];
+    if (options?.attachmentId) {
+      const chosen = atts.find((a) => a.id === options.attachmentId);
+      if (chosen) {
+        setSideMediaItem(
+          resolveComponentAttachmentToMediaItem(chosen, compId, compName, allMachineContents)
+        );
+        return;
+      }
+    }
+
+    if (options?.autoPlayFirst) {
+      const preferred =
+        atts.find(
+          (a) =>
+            a.kind === 'video_operation' ||
+            a.kind === 'video_maintenance' ||
+            (a.url ? isVideoLikeUrl(a.url) : false)
+        ) || atts[0];
+      if (preferred) {
+        setSideMediaItem(
+          resolveComponentAttachmentToMediaItem(preferred, compId, compName, allMachineContents)
+        );
+        return;
+      }
+    }
+
+    setSideMediaItem((prev) => (prev && prev.componentId === compId ? prev : null));
+  };
 
   const persistTrainingProject = async (
     nextProject: Equipment3DTrainingProject,
@@ -1077,158 +1130,136 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
     return items;
   }, [trainingProject.components, allMachineContents, directEquipmentPdfs]);
 
-  const handleVoiceCommand = (match: VoiceCommandMatch) => {
-    setVoiceStatus(match.feedbackText);
-    if (!match.matched) {
-      onNotify?.(match.feedbackText, 'info');
-      return;
-    }
-    switch (match.action) {
-      case 'open_3d':
-        setMediaViewerItem(null);
-        setViewMode('3d');
-        break;
-      case 'select_equipment': {
-        const q = normalizeVoiceText(match.equipmentQuery || '');
-        const found = allEquipments.find((eq) =>
-          normalizeVoiceText(`${eq.manufacturer} ${eq.model}`).includes(q)
-        );
-        if (found && onSelectEquipmentById) {
-          onSelectEquipmentById(found.id);
-          onNotify?.(`Equipamento selecionado: ${found.manufacturer} ${found.model}`, 'success');
-        } else {
-          onNotify?.(`Equipamento "${match.equipmentQuery}" não encontrado.`, 'info');
-        }
-        break;
+  const {
+    voiceActive,
+    voiceEngineState,
+    voiceStatus,
+    instructorSpeaking,
+    instructorSubtitle,
+    voiceHelpOpen,
+    setVoiceHelpOpen,
+    guidedModuleId,
+    guidedStepIdx,
+    setGuidedPosition,
+    toggleVoice: handleToggleVoice,
+    stopSpeakingNow,
+    speakText,
+    submitVoiceText,
+  } = useVoiceTrainingAssistant({
+    equipment,
+    viewerRef,
+    detectedComponents,
+    componentsMeta: trainingProject.components,
+    selectedComponentId,
+    guidedModules: trainingProject.guidedTrainings,
+    hasModel3D: !scopedEquipmentData || scopedEquipmentData.include3DModel,
+    canAccessComponents: true,
+    onSelectComponent: (cid, openInsp) => {
+      openComponentInsideSidePanel(cid);
+      if (openInsp) setInspectionOpen(true);
+    },
+    onOpen3D: () => {
+      setMediaViewerItem(null);
+      setViewMode('3d');
+    },
+    onBackTo3D: () => {
+      setMediaViewerItem(null);
+      setActiveContentObject(null);
+      setSideMediaItem(null);
+      setInspectionOpen(false);
+      setViewMode('3d');
+    },
+    onShowComponents: () => {
+      setStudioTab('components');
+      setShowStudioPanel(true);
+    },
+    onHideComponents: () => {
+      setShowStudioPanel(false);
+    },
+    onShowInspectionPoints: () => {
+      setStudioTab('annotations');
+      setShowStudioPanel(true);
+    },
+    onChangeExplode: (val) => {
+      setExplodeValue(val);
+    },
+    onResetAll3D: () => {
+      setXrayMode(false);
+      setExplodeValue(0);
+    },
+    onOpenManual: () => {
+      const target = linkedEquipmentFiles.find((f) => f.kind === 'pdf');
+      if (target) setMediaViewerItem(target);
+      else onNotify?.('Nenhum manual PDF vinculado a este equipamento.', 'info');
+    },
+    onOpenDocument: () => {
+      const target = linkedEquipmentFiles.find(
+        (f) => f.kind === 'pdf' || f.kind === 'document' || f.kind === 'image'
+      );
+      if (target) setMediaViewerItem(target);
+      else onNotify?.('Nenhum documento vinculado a este equipamento.', 'info');
+    },
+    onOpenVideo: () => {
+      const target = linkedEquipmentFiles.find((f) => f.kind === 'video');
+      if (target) setMediaViewerItem(target);
+      else onNotify?.('Nenhum vídeo vinculado a este equipamento.', 'info');
+    },
+    onOpenLink: () => {
+      const target = linkedEquipmentFiles.find((f) => f.kind === 'link');
+      if (target) setMediaViewerItem(target);
+      else onNotify?.('Nenhum link externo vinculado a este equipamento.', 'info');
+    },
+    onOpenComponentMedia: (compId, attachmentId) => {
+      setViewMode('3d');
+      openComponentInsideSidePanel(compId, {
+        attachmentId,
+        autoPlayFirst: !attachmentId,
+      });
+      viewerRef.current?.focusComponentById(compId);
+    },
+    onSelectEquipmentQuery: (query) => {
+      const q = normalizeVoiceText(query);
+      const found = allEquipments.find((eq) =>
+        normalizeVoiceText(`${eq.manufacturer} ${eq.model}`).includes(q)
+      );
+      if (found && onSelectEquipmentById) {
+        onSelectEquipmentById(found.id);
+        onNotify?.(`Equipamento selecionado: ${found.manufacturer} ${found.model}`, 'success');
+      } else {
+        onNotify?.(`Equipamento "${query}" não encontrado.`, 'info');
       }
-      case 'rotate_left':
-        setViewMode('3d');
-        viewerRef.current?.rotateLeft();
-        break;
-      case 'rotate_right':
-        setViewMode('3d');
-        viewerRef.current?.rotateRight();
-        break;
-      case 'view_front':
-        setViewMode('3d');
-        viewerRef.current?.applyPreset('front');
-        break;
-      case 'view_side':
-        setViewMode('3d');
-        viewerRef.current?.applyPreset('right');
-        break;
-      case 'view_rear':
-        setViewMode('3d');
-        viewerRef.current?.applyPreset('back');
-        break;
-      case 'view_top':
-        setViewMode('3d');
-        viewerRef.current?.applyPreset('top');
-        break;
-      case 'zoom_in':
-        setViewMode('3d');
-        viewerRef.current?.zoomIn();
-        break;
-      case 'zoom_out':
-        setViewMode('3d');
-        viewerRef.current?.zoomOut();
-        break;
-      case 'center':
-        setViewMode('3d');
-        viewerRef.current?.centerCamera();
-        break;
-      case 'reset':
-        setXrayMode(false);
-        setExplodeValue(0);
-        viewerRef.current?.resetAll();
-        break;
-      case 'show_components':
-        setStudioTab('components');
-        setShowStudioPanel(true);
-        viewerRef.current?.setComponentsDrawerOpen(true);
-        break;
-      case 'hide_components':
-        setShowStudioPanel(false);
-        viewerRef.current?.setComponentsDrawerOpen(false);
-        break;
-      case 'highlight_engine':
-        viewerRef.current?.highlightPartByKeywords(['motor', 'engine', 'power', 'diesel']);
-        break;
-      case 'highlight_hydraulic_pump':
-        viewerRef.current?.highlightPartByKeywords(['bomba', 'pump', 'hidraul', 'hydraul']);
-        break;
-      case 'show_hydraulic_system':
-        viewerRef.current?.highlightPartByKeywords(['hidraul', 'hydraul', 'cilindro', 'cylinder', 'bomba']);
-        break;
-      case 'show_electrical_system':
-        viewerRef.current?.highlightPartByKeywords(['eletr', 'electr', 'painel', 'bateria', 'sensor', 'cabin']);
-        break;
-      case 'explode':
-        setExplodeValue(0.75);
-        viewerRef.current?.setExplode(0.75);
-        break;
-      case 'reassemble':
-        setExplodeValue(0);
-        viewerRef.current?.setExplode(0);
-        break;
-      case 'show_inspection_points':
-        setStudioTab('annotations');
-        setShowStudioPanel(true);
-        viewerRef.current?.showInspectionPoints();
-        break;
-      case 'open_manual': {
-        const target = linkedEquipmentFiles.find((f) => f.kind === 'pdf');
-        if (target) setMediaViewerItem(target);
-        else onNotify?.('Nenhum manual PDF vinculado a este equipamento.', 'info');
-        break;
-      }
-      case 'open_document': {
-        const target = linkedEquipmentFiles.find((f) => f.kind === 'pdf' || f.kind === 'document' || f.kind === 'image');
-        if (target) setMediaViewerItem(target);
-        else onNotify?.('Nenhum documento vinculado a este equipamento.', 'info');
-        break;
-      }
-      case 'open_video': {
-        const target = linkedEquipmentFiles.find((f) => f.kind === 'video');
-        if (target) setMediaViewerItem(target);
-        else onNotify?.('Nenhum vídeo vinculado a este equipamento.', 'info');
-        break;
-      }
-      case 'open_link': {
-        const target = linkedEquipmentFiles.find((f) => f.kind === 'link');
-        if (target) setMediaViewerItem(target);
-        else onNotify?.('Nenhum link externo vinculado a este equipamento.', 'info');
-        break;
-      }
-      case 'back_to_3d':
-        setMediaViewerItem(null);
-        setActiveContentObject(null);
-        setInspectionOpen(false);
-        setViewMode('3d');
-        break;
-    }
-  };
-
-  const handleToggleVoice = () => {
-    if (voiceActive) {
-      voiceControllerRef.current?.stop();
-      setVoiceActive(false);
-      setVoiceStatus('Comando de voz desativado.');
-      return;
-    }
-    const ctrl = createVoiceRecognitionController({
-      speakFeedback: false,
-      onCommand: (m) => handleVoiceCommand(m),
-      onInterim: (txt) => setVoiceStatus(`Ouvindo: "${txt}"`),
-      onStateChange: (active, status) => {
-        setVoiceActive(active);
-        setVoiceStatus(status);
-      },
-      onError: (msg) => onNotify?.(msg, 'error'),
-    });
-    voiceControllerRef.current = ctrl;
-    ctrl.start();
-  };
+    },
+    onOpenTrainingStep: () => {
+      setStudioTab('guided');
+      setShowStudioPanel(true);
+    },
+    onCompleteStep: (_modId, stepId, finishModule) => {
+      const mod = trainingProject.guidedTrainings.find((m) => m.id === _modId);
+      const prevProg = trainingProject.studentProgress || {
+        completedStepIds: [],
+        completedTrainingIds: [],
+        solvedFaultIds: [],
+        answeredQuestionIds: [],
+        correctAnswersCount: 0,
+        lastActivityAt: new Date().toISOString(),
+      };
+      const completedStepIds = Array.from(new Set([...prevProg.completedStepIds, stepId]));
+      const completedTrainingIds =
+        finishModule && mod
+          ? Array.from(new Set([...prevProg.completedTrainingIds, mod.id]))
+          : prevProg.completedTrainingIds;
+      persistTrainingProject({
+        ...trainingProject,
+        studentProgress: {
+          ...prevProg,
+          completedStepIds,
+          completedTrainingIds,
+          lastActivityAt: new Date().toISOString(),
+        },
+      });
+    },
+    onNotify,
+  });
 
   const panelFilteredContents = useMemo(() => {
     const q = filesPanelSearch.trim().toLowerCase();
@@ -1579,13 +1610,54 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
                   type="button"
                   onClick={handleToggleVoice}
                   className={`min-h-[36px] px-2.5 py-1.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer border ${
-                    voiceActive
+                    voiceEngineState === 'error'
+                      ? 'bg-red-600 text-white border-red-400'
+                      : instructorSpeaking || voiceEngineState === 'speaking'
+                      ? 'bg-amber-400 text-[#101B2D] border-amber-300'
+                      : voiceEngineState === 'processing'
+                      ? 'bg-sky-500 text-white border-sky-400'
+                      : voiceActive || voiceEngineState === 'listening'
                       ? 'bg-emerald-600 text-white border-emerald-400'
                       : 'bg-slate-50 dark:bg-[#1B2738] text-slate-700 dark:text-[#E9EDF2] border-slate-200 dark:border-[#2A394E]'
                   }`}
                 >
-                  {voiceActive ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
-                  {voiceActive ? 'Voz Ativa' : 'Comando de Voz'}
+                  {instructorSpeaking || voiceEngineState === 'speaking' ? (
+                    <Volume2 className="w-3.5 h-3.5" />
+                  ) : voiceActive ? (
+                    <Mic className="w-3.5 h-3.5" />
+                  ) : (
+                    <MicOff className="w-3.5 h-3.5" />
+                  )}
+                  {instructorSpeaking || voiceEngineState === 'speaking'
+                    ? 'Instrutor falando'
+                    : voiceEngineState === 'processing'
+                    ? 'Processando...'
+                    : voiceEngineState === 'error'
+                    ? 'Erro Voz'
+                    : voiceActive
+                    ? 'Ouvindo...'
+                    : 'Comando de Voz'}
+                </button>
+
+                {instructorSpeaking && (
+                  <button
+                    type="button"
+                    onClick={() => stopSpeakingNow()}
+                    className="min-h-[36px] px-2.5 py-1.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer bg-red-600 hover:bg-red-500 text-white border border-red-400"
+                  >
+                    <VolumeX className="w-3.5 h-3.5" />
+                    Pare agora
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setVoiceHelpOpen(true)}
+                  className="min-h-[36px] px-2.5 py-1.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer border bg-slate-50 dark:bg-[#1B2738] text-slate-700 dark:text-[#E9EDF2] border-slate-200 dark:border-[#2A394E] hover:border-[#F28C28]"
+                  title="Ver comandos de voz e enviar pergunta"
+                >
+                  <HelpCircle className="w-3.5 h-3.5 text-[#F28C28]" />
+                  Ajuda Voz
                 </button>
 
                 <button
@@ -1626,171 +1698,256 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
             )}
 
           {viewMode === '3d' && show3DTab ? (
-            <ErrorBoundary
-              compact
-              fallbackTitle="Erro ao carregar ambiente 3D"
-              fallbackDescription="Um problema gráfico/WebGL interrompeu a renderização 3D. Clique em Tentar Novamente para restaurar."
-            >
-              <Equipment3DViewer
-              viewerRef={viewerRef}
-              modelType={equipment.model3DType}
-              modelName={equipment.model}
-              manufacturer={equipment.manufacturer}
-              activeAsset={activeAsset}
-              activeTextureImageUrl={effectiveTextureUrl}
-              scene3DImages={equipment.scene3DImages || []}
-              availableGalleryImages={availableGalleryImages}
+            <Interactive3DWorkspace
+              equipment={equipment}
+              selectedComponent={selectedComponentInfo}
+              allComponents={detectedComponents}
               componentsMeta={trainingProject.components}
-              annotations={trainingProject.annotations}
-              faultMarkers={trainingProject.faultSimulations}
-              activeScenario={activeScenario}
-              selectedComponentId={selectedComponentId}
-              selectedAnnotationId={selectedAnnotationId}
-              xrayMode={xrayMode}
-              optimizeTextures={optimizeTextures}
-              workspaceMode={workspaceMode}
-              deviceMode={deviceMode}
-              offlineCachedIds={offline3DCachedIds}
-              onAssetCachedOffline={(assetId) => {
-                setOffline3DCachedIds((prev) => {
-                  const next = new Set(prev);
-                  next.add(assetId);
-                  return next;
-                });
-              }}
-              interactionSettings={
-                trainingProject.interactionSettings || DEFAULT_INTERACTION_SETTINGS
-              }
-              transformMode={transformMode}
-              placementAnnotationDraft={placementAnnotationDraft}
-              onPartSelected={(partTitle) => setSelected3DHint(partTitle)}
-              onComponentsDetected={setDetectedComponents}
-              onSelectComponent={(cid, meta) => {
-                setSelectedComponentId(cid);
-                if (meta) setSelected3DHint(meta.name);
-              }}
-              onPlaceAnnotationAtPoint={(point, cid, cname) => {
-                if (!canEditStudio) return;
-                const nowIso = new Date().toISOString();
-                const newAnn: Annotation3DItem = {
-                  id: `ann-${Date.now()}`,
-                  type: placementAnnotationDraft.type,
-                  name:
-                    placementAnnotationDraft.text.trim() ||
-                    cname ||
-                    'Objeto Técnico 3D',
-                  code: `OBJ-${String(trainingProject.annotations.length + 1).padStart(2, '0')}`,
-                  text:
-                    placementAnnotationDraft.text.trim() ||
-                    cname ||
-                    'Ponto de Inspeção',
-                  componentId: cid,
-                  componentName: cname,
-                  anchorMode: cid ? 'component_surface' : 'model_point',
-                  position: point,
-                  rotation: [0, 0, 0],
-                  scaleVec: [1, 1, 1],
-                  opacity: 1,
-                  color: placementAnnotationDraft.color || '#F28C28',
-                  size: 1,
-                  thickness: 1,
-                  visible: true,
-                  attachments: [],
-                  createdBy: actorName,
-                  updatedAt: nowIso,
-                };
+              panelOpen={inspectionOpen}
+              activeMediaItem={sideMediaItem}
+              onSelectMediaItem={setSideMediaItem}
+              onSelectComponent={(cid) => openComponentInsideSidePanel(cid)}
+              onSaveComponentMeta={(nextMeta) => {
                 persistTrainingProject(
                   {
                     ...trainingProject,
-                    annotations: [...trainingProject.annotations, newAnn],
+                    components: {
+                      ...trainingProject.components,
+                      [nextMeta.componentId]: nextMeta,
+                    },
                   },
-                  `Objeto 3D adicionado: ${newAnn.text}`
-                );
-                setSelectedAnnotationId(newAnn.id);
-                setPlacementAnnotationDraft((prev) => ({ ...prev, active: false }));
-                setStudioTab('annotations');
-                setShowStudioPanel(true);
-                onNotify?.(`Objeto "${newAnn.text}" fixado no modelo 3D!`, 'success');
-              }}
-              onSelectAnnotation={(ann) => {
-                setSelectedAnnotationId(ann.id);
-                if (
-                  workspaceMode === 'student' ||
-                  ann.type === 'interactive_box' ||
-                  ann.type === 'info_balloon' ||
-                  ann.type === 'inspection_point' ||
-                  ((ann.attachments?.length || 0) > 0 && transformMode === 'none')
-                ) {
-                  setActiveContentObject(ann);
-                }
-                if (workspaceMode === 'instructor') {
-                  setStudioTab('annotations');
-                  setShowStudioPanel(true);
-                }
-              }}
-              onUpdateAnnotationTransform={(annId, pos, rot, scaleVec, localOffset) => {
-                if (!canEditStudio) return;
-                persistTrainingProject({
-                  ...trainingProject,
-                  annotations: trainingProject.annotations.map((a) =>
-                    a.id === annId
-                      ? {
-                          ...a,
-                          position: pos,
-                          rotation: rot,
-                          scaleVec,
-                          localOffset: localOffset ?? a.localOffset,
-                          updatedAt: new Date().toISOString(),
-                        }
-                      : a
-                  ),
-                });
-              }}
-              onChangeInteractionSettings={(nextSettings) => {
-                persistTrainingProject(
-                  {
-                    ...trainingProject,
-                    interactionSettings: nextSettings,
-                  },
-                  'Configurações de interação por gestos atualizadas'
+                  `Conteúdo do componente 3D atualizado: ${nextMeta.name}`
                 );
               }}
-              onGestureDetected={(gesture, targetId) =>
-                setLastDetectedGesture({ gesture, targetId, at: Date.now() })
+              onClosePanel={() => {
+                setInspectionOpen(false);
+                setSideMediaItem(null);
+                setArea2Cursor(null);
+              }}
+              libraryContents={allMachineContents}
+              canEdit={canEditStudio}
+              onHighlightComponent={(cid) => viewerRef.current?.focusComponentById(cid)}
+              onSpeakText={(txt) =>
+                speakText(txt, { language: 'pt-BR', interrupt: true, force: true })
               }
-              onOpenInteractionSettings={() => {
-                setStudioTab('interaction');
-                setShowStudioPanel(true);
-              }}
-              onRequestCloseContentWindow={() => setActiveContentObject(null)}
-              onOpenInspectionForSelected={() => setInspectionOpen(true)}
-              onToggleXrayExternal={() => setXrayMode((v) => !v)}
-              onExplodeChangeExternal={(val) => setExplodeValue(val)}
-              onSceneImagesChange={handleSceneImagesChange}
-              onPhotoCaptured={(dataUrl) => setCapturedPhotoUrl(dataUrl)}
               onNotify={onNotify}
-              emptyScene={is3DStageEmpty}
-              onOpenLibrary={() => setLibraryModalOpen(true)}
-              onImport3DFile={(file) => {
-                processUploaded3DFile(file);
-              }}
-              onRemoveCurrentModel={handleRemoveCurrentModelFromView}
-              onToggleVoice={handleToggleVoice}
-              voiceActive={voiceActive}
-              voiceStatus={voiceStatus}
-              linkedEquipmentFiles={linkedEquipmentFiles}
-              onOpenMediaItem={(item) => setMediaViewerItem(item)}
-              onRequestComponentFiles={(compId) => {
-                setSelectedComponentId(compId);
-                const compMatch = linkedEquipmentFiles.find((f) => f.componentId === compId);
-                if (compMatch) {
-                  setMediaViewerItem(compMatch);
-                } else {
-                  setInspectionOpen(true);
-                }
-              }}
-            />
-            </ErrorBoundary>
+              workspaceRef={splitWorkspaceRef}
+              area2Cursor={area2Cursor}
+            >
+              {({ splitOpen }) => (
+                <ErrorBoundary
+                  compact
+                  fallbackTitle="Erro ao carregar ambiente 3D"
+                  fallbackDescription="Um problema gráfico/WebGL interrompeu a renderização 3D. Clique em Tentar Novamente para restaurar."
+                >
+                  <Equipment3DViewer
+                    viewerRef={viewerRef}
+                    fillParent={splitOpen}
+                    gestureWorkspaceRef={splitOpen ? splitWorkspaceRef : undefined}
+                    onWorkspaceArea2Cursor={setArea2Cursor}
+                    modelType={equipment.model3DType}
+                    modelName={equipment.model}
+                    manufacturer={equipment.manufacturer}
+                    activeAsset={activeAsset}
+                    activeTextureImageUrl={effectiveTextureUrl}
+                    scene3DImages={equipment.scene3DImages || []}
+                    availableGalleryImages={availableGalleryImages}
+                    componentsMeta={trainingProject.components}
+                    annotations={trainingProject.annotations}
+                    faultMarkers={trainingProject.faultSimulations}
+                    activeScenario={activeScenario}
+                    selectedComponentId={selectedComponentId}
+                    selectedAnnotationId={selectedAnnotationId}
+                    xrayMode={xrayMode}
+                    optimizeTextures={optimizeTextures}
+                    workspaceMode={workspaceMode}
+                    deviceMode={deviceMode}
+                    offlineCachedIds={offline3DCachedIds}
+                    onAssetCachedOffline={(assetId) => {
+                      setOffline3DCachedIds((prev) => {
+                        const next = new Set(prev);
+                        next.add(assetId);
+                        return next;
+                      });
+                    }}
+                    interactionSettings={
+                      trainingProject.interactionSettings || DEFAULT_INTERACTION_SETTINGS
+                    }
+                    transformMode={transformMode}
+                    placementAnnotationDraft={placementAnnotationDraft}
+                    onPartSelected={(partTitle) => setSelected3DHint(partTitle)}
+                    onComponentsDetected={setDetectedComponents}
+                    onSelectComponent={(cid, meta) => {
+                      openComponentInsideSidePanel(cid, { fallbackName: meta?.name });
+                    }}
+                    onPlaceAnnotationAtPoint={(point, cid, cname) => {
+                      if (!canEditStudio) return;
+                      const nowIso = new Date().toISOString();
+                      const newAnn: Annotation3DItem = {
+                        id: `ann-${Date.now()}`,
+                        type: placementAnnotationDraft.type,
+                        name:
+                          placementAnnotationDraft.text.trim() ||
+                          cname ||
+                          'Objeto Técnico 3D',
+                        code: `OBJ-${String(trainingProject.annotations.length + 1).padStart(2, '0')}`,
+                        text:
+                          placementAnnotationDraft.text.trim() ||
+                          cname ||
+                          'Ponto de Inspeção',
+                        componentId: cid,
+                        componentName: cname,
+                        anchorMode: cid ? 'component_surface' : 'model_point',
+                        position: point,
+                        rotation: [0, 0, 0],
+                        scaleVec: [1, 1, 1],
+                        opacity: 1,
+                        color: placementAnnotationDraft.color || '#F28C28',
+                        size: 1,
+                        thickness: 1,
+                        visible: true,
+                        attachments: [],
+                        createdBy: actorName,
+                        updatedAt: nowIso,
+                      };
+                      persistTrainingProject(
+                        {
+                          ...trainingProject,
+                          annotations: [...trainingProject.annotations, newAnn],
+                        },
+                        `Objeto 3D adicionado: ${newAnn.text}`
+                      );
+                      setSelectedAnnotationId(newAnn.id);
+                      setPlacementAnnotationDraft((prev) => ({ ...prev, active: false }));
+                      setStudioTab('annotations');
+                      setShowStudioPanel(true);
+                      onNotify?.(`Objeto "${newAnn.text}" fixado no modelo 3D!`, 'success');
+                    }}
+                    onSelectAnnotation={(ann) => {
+                      setSelectedAnnotationId(ann.id);
+                      if (ann.componentId) {
+                        const firstAtt = ann.attachments?.[0];
+                        if (firstAtt && (firstAtt.url || firstAtt.dataUrl)) {
+                          openComponentInsideSidePanel(ann.componentId);
+                          setSideMediaItem({
+                            id: firstAtt.id,
+                            title: firstAtt.title,
+                            kind:
+                              firstAtt.kind === 'pdf'
+                                ? 'pdf'
+                                : firstAtt.kind === 'image'
+                                ? 'image'
+                                : firstAtt.kind === 'video_operation' ||
+                                  firstAtt.kind === 'video_maintenance'
+                                ? 'video'
+                                : 'link',
+                            url: firstAtt.url,
+                            dataUrl: firstAtt.dataUrl,
+                            mimeType: firstAtt.mimeType,
+                            description: firstAtt.description,
+                            componentId: ann.componentId,
+                            sourceLabel: ann.text || ann.name || 'Objeto 3D',
+                          });
+                        } else {
+                          openComponentInsideSidePanel(ann.componentId);
+                        }
+                      } else if (
+                        workspaceMode === 'student' ||
+                        ann.type === 'interactive_box' ||
+                        ann.type === 'info_balloon' ||
+                        ann.type === 'inspection_point' ||
+                        ((ann.attachments?.length || 0) > 0 && transformMode === 'none')
+                      ) {
+                        setActiveContentObject(ann);
+                      }
+                      if (workspaceMode === 'instructor') {
+                        setStudioTab('annotations');
+                        setShowStudioPanel(true);
+                      }
+                    }}
+                    onUpdateAnnotationTransform={(annId, pos, rot, scaleVec, localOffset) => {
+                      if (!canEditStudio) return;
+                      persistTrainingProject({
+                        ...trainingProject,
+                        annotations: trainingProject.annotations.map((a) =>
+                          a.id === annId
+                            ? {
+                                ...a,
+                                position: pos,
+                                rotation: rot,
+                                scaleVec,
+                                localOffset: localOffset ?? a.localOffset,
+                                updatedAt: new Date().toISOString(),
+                              }
+                            : a
+                        ),
+                      });
+                    }}
+                    onChangeInteractionSettings={(nextSettings) => {
+                      persistTrainingProject(
+                        {
+                          ...trainingProject,
+                          interactionSettings: nextSettings,
+                        },
+                        'Configurações de interação por gestos atualizadas'
+                      );
+                    }}
+                    onGestureDetected={(gesture, targetId) =>
+                      setLastDetectedGesture({ gesture, targetId, at: Date.now() })
+                    }
+                    onOpenInteractionSettings={() => {
+                      setStudioTab('interaction');
+                      setShowStudioPanel(true);
+                    }}
+                    onRequestCloseContentWindow={() => {
+                      setActiveContentObject(null);
+                      setSideMediaItem(null);
+                    }}
+                    onOpenInspectionForSelected={() => {
+                      const targetId =
+                        selectedComponentId || detectedComponents[0]?.componentId || null;
+                      if (targetId) {
+                        openComponentInsideSidePanel(targetId);
+                      } else {
+                        setInspectionOpen(true);
+                      }
+                    }}
+                    onToggleXrayExternal={() => setXrayMode((v) => !v)}
+                    onExplodeChangeExternal={(val) => setExplodeValue(val)}
+                    onSceneImagesChange={handleSceneImagesChange}
+                    onPhotoCaptured={(dataUrl) => setCapturedPhotoUrl(dataUrl)}
+                    onNotify={onNotify}
+                    emptyScene={is3DStageEmpty}
+                    onOpenLibrary={() => setLibraryModalOpen(true)}
+                    onImport3DFile={(file) => {
+                      processUploaded3DFile(file);
+                    }}
+                    onRemoveCurrentModel={handleRemoveCurrentModelFromView}
+                    onToggleVoice={handleToggleVoice}
+                    voiceActive={voiceActive}
+                    voiceEngineState={voiceEngineState}
+                    voiceStatus={voiceStatus}
+                    instructorSpeaking={instructorSpeaking}
+                    instructorSubtitle={instructorSubtitle}
+                    onStopSpeaking={() => stopSpeakingNow()}
+                    onHelpVoice={() => setVoiceHelpOpen(true)}
+                    onManualVoiceTranscript={(txt) => submitVoiceText(txt)}
+                    linkedEquipmentFiles={linkedEquipmentFiles}
+                    onOpenMediaItem={(item) => {
+                      if (item.componentId) {
+                        openComponentInsideSidePanel(item.componentId);
+                        setSideMediaItem(item);
+                      } else {
+                        setMediaViewerItem(item);
+                      }
+                    }}
+                    onRequestComponentFiles={(compId) => {
+                      openComponentInsideSidePanel(compId, { autoPlayFirst: true });
+                    }}
+                  />
+                </ErrorBoundary>
+              )}
+            </Interactive3DWorkspace>
           ) : showPhotoTab ? (
             <div className="w-full h-[380px] rounded-xl overflow-hidden bg-[#101B2D] border border-slate-200 dark:border-[#2A394E]">
               {equipment.image ? (
@@ -1857,9 +2014,7 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
               actorName={actorName}
               onUpdateProject={(next, audit) => persistTrainingProject(next, audit)}
               onSelectComponent={(cid, openInsp) => {
-                setSelectedComponentId(cid);
-                const found = detectedComponents.find((c) => c.componentId === cid);
-                if (found) setSelected3DHint(found.name);
+                openComponentInsideSidePanel(cid);
                 if (openInsp) setInspectionOpen(true);
               }}
               onFocusComponent={(cid) => viewerRef.current?.focusComponentById(cid)}
@@ -1914,6 +2069,12 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
                 onNotify?.('Relatório técnico em PDF exportado!', 'success');
               }}
               onNotify={onNotify}
+              controlledModuleId={guidedModuleId}
+              controlledStepIdx={guidedStepIdx}
+              onChangeGuidedPosition={setGuidedPosition}
+              onSpeakText={(txt) =>
+                speakText(txt, { language: 'pt-BR', interrupt: true, force: true, rememberAsInstruction: true })
+              }
             />
           )}
 
@@ -3578,32 +3739,7 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
         </div>
       )}
 
-      {/* Modo Inspeção & Anexar Conteúdo ao Componente Drawer */}
-      {inspectionOpen && selectedComponentInfo && (
-        <ComponentInspectionDrawer
-          component={selectedComponentInfo}
-          metadata={trainingProject.components[selectedComponentInfo.componentId]}
-          workspaceMode={workspaceMode}
-          libraryContents={allMachineContents}
-          onClose={() => setInspectionOpen(false)}
-          onOpenMediaItem={(item) => setMediaViewerItem(item)}
-          onSaveMetadata={(nextMeta) => {
-            persistTrainingProject(
-              {
-                ...trainingProject,
-                components: {
-                  ...trainingProject.components,
-                  [nextMeta.componentId]: nextMeta,
-                },
-              },
-              `Ficha técnica do componente atualizada: ${nextMeta.name}`
-            );
-          }}
-          onNotify={onNotify}
-        />
-      )}
-
-      {/* Interactive 3D Object Content Overlay (Accessible in both 3D & AR modes) */}
+      {/* Interactive 3D Object Content Overlay (Accessible for unlinked/standalone annotations) */}
       <InteractiveObjectContentModal
         annotation={activeContentObject}
         linkedContents={allMachineContents}
@@ -3686,6 +3822,18 @@ export const EquipmentDetailView: React.FC<EquipmentDetailViewProps> = ({
           </div>
         </div>
       )}
+      <VoiceCommandsHelpPanel
+        open={voiceHelpOpen}
+        onClose={() => setVoiceHelpOpen(false)}
+        voiceActive={voiceActive}
+        voiceEngineState={voiceEngineState}
+        voiceStatus={voiceStatus}
+        instructorSpeaking={instructorSpeaking}
+        instructorSubtitle={instructorSubtitle}
+        onToggleVoice={handleToggleVoice}
+        onStopSpeaking={() => stopSpeakingNow()}
+        onSubmitCommandText={(txt) => submitVoiceText(txt)}
+      />
     </div>
   );
 };

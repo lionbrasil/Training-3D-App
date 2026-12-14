@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertOctagon,
   ArrowLeft,
@@ -58,6 +58,7 @@ import { InteractionSettingsPanel } from './InteractionSettingsPanel';
 import { DEFAULT_INTERACTION_SETTINGS, GESTURE_LABELS } from '../services/handTrackingService';
 import { generateQrCodeDataUrl } from '../services/qrService';
 import { buildEquipmentShareUrl } from '../services/projectExportService';
+import { speakInstructorText } from '../services/voiceCommandService';
 
 export type StudioPanelTab =
   | 'components'
@@ -111,6 +112,10 @@ interface TrainingStudioPanelsProps {
   onImportJsonBackup: (file: File) => void;
   onExportPdfReport: () => void;
   onNotify?: (msg: string, type?: 'success' | 'error' | 'info') => void;
+  controlledModuleId?: string;
+  controlledStepIdx?: number;
+  onChangeGuidedPosition?: (moduleId: string, stepIdx: number) => void;
+  onSpeakText?: (text: string) => void;
 }
 
 const ANNOTATION_TYPES: Array<{ id: Annotation3DType; label: string }> = [
@@ -186,6 +191,10 @@ export const TrainingStudioPanels: React.FC<TrainingStudioPanelsProps> = ({
   onImportJsonBackup,
   onExportPdfReport,
   onNotify,
+  controlledModuleId,
+  controlledStepIdx,
+  onChangeGuidedPosition,
+  onSpeakText,
 }) => {
   const isInstructor = workspaceMode === 'instructor';
   const [compSearch, setCompSearch] = useState('');
@@ -203,10 +212,26 @@ export const TrainingStudioPanels: React.FC<TrainingStudioPanelsProps> = ({
   const [newPropKind, setNewPropKind] = useState<ScenarioPropKind>('workbench');
 
   // Guided training states
-  const [activeModuleId, setActiveModuleId] = useState<string>(
+  const [internalModuleId, setInternalModuleId] = useState<string>(
     project.guidedTrainings[0]?.id || ''
   );
-  const [activeStepIdx, setActiveStepIdx] = useState(0);
+  const [internalStepIdx, setInternalStepIdx] = useState(0);
+  const activeModuleId = controlledModuleId !== undefined ? controlledModuleId : internalModuleId;
+  const activeStepIdx = controlledStepIdx !== undefined ? controlledStepIdx : internalStepIdx;
+  const setActiveModuleId = (id: string) => {
+    setInternalModuleId(id);
+    onChangeGuidedPosition?.(id, 0);
+  };
+  const setActiveStepIdx = (idx: number) => {
+    setInternalStepIdx(idx);
+    onChangeGuidedPosition?.(activeModuleId || project.guidedTrainings[0]?.id || '', idx);
+  };
+  useEffect(() => {
+    if (controlledModuleId !== undefined) setInternalModuleId(controlledModuleId);
+  }, [controlledModuleId]);
+  useEffect(() => {
+    if (controlledStepIdx !== undefined) setInternalStepIdx(controlledStepIdx);
+  }, [controlledStepIdx]);
   const [newModuleTitle, setNewModuleTitle] = useState('');
   const [newModuleDesc, setNewModuleDesc] = useState('');
   const [showStepForm, setShowStepForm] = useState(false);
@@ -513,15 +538,15 @@ export const TrainingStudioPanels: React.FC<TrainingStudioPanelsProps> = ({
   const activeStep = activeModule?.steps[activeStepIdx] || null;
 
   const speakNarration = (text: string) => {
-    if (!text.trim() || typeof window === 'undefined' || !('speechSynthesis' in window)) {
-      onNotify?.('Síntese de voz não disponível neste navegador.', 'info');
+    if (!text.trim()) return;
+    if (onSpeakText) {
+      onSpeakText(text);
       return;
     }
-    window.speechSynthesis.cancel();
-    const utter = new SpeechSynthesisUtterance(text);
-    utter.lang = 'pt-BR';
-    utter.rate = 1.0;
-    window.speechSynthesis.speak(utter);
+    const ok = speakInstructorText(text, { lang: 'pt-BR', interrupt: true, force: true });
+    if (!ok) {
+      onNotify?.('Síntese de voz não disponível neste navegador.', 'info');
+    }
   };
 
   const handleActivateStep = (step: GuidedStepItem, idx: number) => {

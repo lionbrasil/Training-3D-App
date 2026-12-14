@@ -805,6 +805,127 @@ function resolveUniqueSlug(
   return `${baseSlug.slice(0, 38)}-${Date.now().toString().slice(-6)}`;
 }
 
+const ALL_PUBLICATION_FIELDS = [
+  'mainImage',
+  'model3d',
+  'generalInfo',
+  'technicalSpecs',
+  'engine',
+  'hydraulicSystem',
+  'electricalSystem',
+  'coolingSystem',
+  'undercarriage',
+  'components',
+  'diagrams',
+  'manuals',
+  'videos',
+  'inspectionProcedures',
+  'trainingContents',
+  'externalLinks',
+  'imageGallery',
+] as const;
+
+type PublicationFieldKey = (typeof ALL_PUBLICATION_FIELDS)[number];
+
+function isNonEmptyTechnicalValue(val: unknown): boolean {
+  if (typeof val !== 'string') return false;
+  const trimmed = val.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  return lower !== 'não informado' && lower !== 'nao informado' && lower !== 'não cadastrado' && lower !== 'nao cadastrado';
+}
+
+function cleanTechnicalValue(val: unknown): string {
+  return isNonEmptyTechnicalValue(val) ? String(val).trim() : '';
+}
+
+function normalizePublicationSections(
+  rawSections: unknown,
+  appRec?: Record<string, unknown>
+): Record<PublicationFieldKey, boolean> {
+  if (rawSections && typeof rawSections === 'object') {
+    const src = rawSections as Record<string, unknown>;
+    const out = {} as Record<PublicationFieldKey, boolean>;
+    for (const key of ALL_PUBLICATION_FIELDS) {
+      out[key] = Boolean(src[key]);
+    }
+    return out;
+  }
+
+  const eqData = (appRec?.selectedEquipmentData && typeof appRec.selectedEquipmentData === 'object'
+    ? appRec.selectedEquipmentData
+    : {}) as Record<string, unknown>;
+  const enabled = new Set(
+    Array.isArray(appRec?.enabledSections)
+      ? (appRec?.enabledSections as unknown[]).map(String)
+      : ['model3d', 'manuals', 'diagrams', 'trainings', 'videos', 'links', 'assessments', 'library']
+  );
+
+  const hasSpecs =
+    !Array.isArray(eqData.specFields) || (eqData.specFields as unknown[]).length > 0;
+
+  return {
+    mainImage: eqData.includePhoto !== false,
+    model3d: eqData.include3DModel !== false && enabled.has('model3d'),
+    generalInfo: eqData.includeDescription !== false,
+    technicalSpecs: hasSpecs,
+    engine: false,
+    hydraulicSystem: false,
+    electricalSystem: false,
+    coolingSystem: false,
+    undercarriage: false,
+    components: !Array.isArray(appRec?.allowedComponentIds) || (appRec?.allowedComponentIds as unknown[]).length > 0,
+    diagrams: enabled.has('diagrams'),
+    manuals: enabled.has('manuals'),
+    videos: enabled.has('videos'),
+    inspectionProcedures: enabled.has('assessments') || enabled.has('trainings'),
+    trainingContents: enabled.has('trainings') || enabled.has('library'),
+    externalLinks: enabled.has('links'),
+    imageGallery: false,
+  };
+}
+
+function normalizeSectionOrder(rawOrder: unknown): PublicationFieldKey[] {
+  const valid = new Set<string>(ALL_PUBLICATION_FIELDS);
+  const out: PublicationFieldKey[] = [];
+  if (Array.isArray(rawOrder)) {
+    for (const item of rawOrder) {
+      const key = String(item || '') as PublicationFieldKey;
+      if (valid.has(key) && !out.includes(key)) {
+        out.push(key);
+      }
+    }
+  }
+  for (const key of ALL_PUBLICATION_FIELDS) {
+    if (!out.includes(key)) out.push(key);
+  }
+  return out;
+}
+
+function deriveEnabledSectionsFromPublication(
+  pub: Record<PublicationFieldKey, boolean>
+): string[] {
+  const sections: string[] = [];
+  if (pub.model3d) sections.push('model3d');
+  if (pub.manuals) sections.push('manuals');
+  if (pub.diagrams) sections.push('diagrams');
+  if (pub.trainingContents || pub.inspectionProcedures) sections.push('trainings');
+  if (pub.videos) sections.push('videos');
+  if (pub.externalLinks) sections.push('links');
+  if (pub.inspectionProcedures) sections.push('assessments');
+  if (pub.manuals || pub.diagrams || pub.trainingContents || pub.videos || pub.inspectionProcedures) {
+    sections.push('library');
+  }
+  return sections;
+}
+
+function isAppLive(appRec: Record<string, unknown>): boolean {
+  if (appRec.published !== true) return false;
+  const status = typeof appRec.publicationStatus === 'string' ? appRec.publicationStatus : 'published';
+  if (status !== 'published') return false;
+  return !isAppExpired(appRec);
+}
+
 function sanitizePublicAppSummary(record: Record<string, unknown>): Record<string, unknown> {
   return {
     id: record.id,
@@ -822,7 +943,8 @@ function sanitizePublicAppSummary(record: Record<string, unknown>): Record<strin
     iconUrl: record.iconUrl,
     bannerImageUrl: record.bannerImageUrl,
     accessMode: record.accessMode === 'restricted' ? 'public' : (record.accessMode || 'public'),
-    version: record.version || 1,
+    publicationStatus: record.publicationStatus || (record.published ? 'published' : 'draft'),
+    version: record.publishedVersion || record.version || 1,
     createdBy: record.createdBy,
     ownerRole: record.ownerRole || 'admin',
     updatedAt: record.updatedAt,
@@ -834,6 +956,7 @@ function filterIsolatedEquipment(
   appRec: Record<string, unknown>
 ): Record<string, unknown> {
   const eq = stripDangerousKeys(JSON.parse(JSON.stringify(rawEq)) as Record<string, unknown>);
+  const pubSections = normalizePublicationSections(appRec.publicationSections, appRec);
   const eqData = (appRec.selectedEquipmentData && typeof appRec.selectedEquipmentData === 'object'
     ? appRec.selectedEquipmentData
     : {}) as Record<string, unknown>;
@@ -841,36 +964,84 @@ function filterIsolatedEquipment(
     ? new Set(eqData.specFields.map(String))
     : null;
 
-  if (allowedSpecFields) {
-    for (const field of ['operatingWeight', 'enginePower', 'bucketOrPayload', 'hydraulicPressure']) {
-      if (!allowedSpecFields.has(field)) {
-        eq[field] = '';
-      }
+  // Clean or strip technical specifications
+  for (const field of ['operatingWeight', 'enginePower', 'bucketOrPayload', 'hydraulicPressure']) {
+    if (!pubSections.technicalSpecs || (allowedSpecFields && !allowedSpecFields.has(field))) {
+      eq[field] = '';
+    } else {
+      eq[field] = cleanTechnicalValue(eq[field]);
     }
   }
-  if (eqData.includeDescription === false) {
+
+  // General Info / Description
+  if (!pubSections.generalInfo || eqData.includeDescription === false) {
     eq.description = '';
+  } else {
+    eq.description = cleanTechnicalValue(eq.description);
   }
-  if (eqData.includePhoto === false) {
+
+  // Subsystems (strictly gated per toggle and never emit placeholder strings)
+  const rawSubs =
+    eq.subsystems && typeof eq.subsystems === 'object'
+      ? (eq.subsystems as Record<string, unknown>)
+      : {};
+  eq.subsystems = {
+    generalInfo: pubSections.generalInfo ? cleanTechnicalValue(rawSubs.generalInfo) : '',
+    engine: pubSections.engine ? cleanTechnicalValue(rawSubs.engine) : '',
+    hydraulicSystem: pubSections.hydraulicSystem ? cleanTechnicalValue(rawSubs.hydraulicSystem) : '',
+    electricalSystem: pubSections.electricalSystem ? cleanTechnicalValue(rawSubs.electricalSystem) : '',
+    coolingSystem: pubSections.coolingSystem ? cleanTechnicalValue(rawSubs.coolingSystem) : '',
+    undercarriage: pubSections.undercarriage ? cleanTechnicalValue(rawSubs.undercarriage) : '',
+    inspectionProcedures: pubSections.inspectionProcedures
+      ? cleanTechnicalValue(rawSubs.inspectionProcedures)
+      : '',
+  };
+
+  // Main image
+  if (!pubSections.mainImage || eqData.includePhoto === false) {
     eq.image = '';
   }
 
-  if (eqData.include3DModel === false) {
+  // Image Gallery
+  if (!pubSections.imageGallery) {
+    eq.galleryImages = [];
+  } else if (Array.isArray(eq.galleryImages)) {
+    const selectedGalleryIds = Array.isArray(appRec.selectedGalleryIds)
+      ? new Set((appRec.selectedGalleryIds as unknown[]).map(String))
+      : null;
+    if (selectedGalleryIds) {
+      eq.galleryImages = (eq.galleryImages as Record<string, unknown>[]).filter((img) =>
+        selectedGalleryIds.has(String(img.id || ''))
+      );
+    }
+  }
+
+  // 3D Model
+  if (!pubSections.model3d || eqData.include3DModel === false) {
     eq.model3DAssets = [];
     eq.active3DAssetId = undefined;
+    eq.hideDefaultProceduralModel = true;
+    eq.scene3DImages = [];
   } else if (Array.isArray(eq.model3DAssets)) {
     const allowedAssetIds = Array.isArray(eqData.selected3DAssetIds)
       ? new Set(eqData.selected3DAssetIds.map(String))
       : null;
-    if (allowedAssetIds && allowedAssetIds.size > 0) {
+    if (allowedAssetIds) {
       eq.model3DAssets = (eq.model3DAssets as Record<string, unknown>[]).filter((a) =>
         allowedAssetIds.has(String(a.id || ''))
       );
-      if (eq.active3DAssetId && !allowedAssetIds.has(String(eq.active3DAssetId))) {
+      if ((eq.model3DAssets as unknown[]).length === 0) {
+        eq.active3DAssetId = undefined;
+        eq.hideDefaultProceduralModel = true;
+      } else if (!eq.active3DAssetId || !allowedAssetIds.has(String(eq.active3DAssetId))) {
         const firstAsset = (eq.model3DAssets as Record<string, unknown>[])[0];
         eq.active3DAssetId = firstAsset ? firstAsset.id : undefined;
       }
     }
+  } else {
+    eq.model3DAssets = [];
+    eq.active3DAssetId = undefined;
+    eq.hideDefaultProceduralModel = true;
   }
 
   const allowedComponentIds = Array.isArray(appRec.allowedComponentIds)
@@ -882,43 +1053,281 @@ function filterIsolatedEquipment(
 
   if (eq.trainingProject && typeof eq.trainingProject === 'object') {
     const tp = eq.trainingProject as Record<string, unknown>;
-    if (tp.components && typeof tp.components === 'object') {
-      const nextComponents: Record<string, unknown> = {};
-      for (const [compKey, compVal] of Object.entries(tp.components as Record<string, unknown>)) {
-        if (!compVal || typeof compVal !== 'object') continue;
-        const compObj = { ...(compVal as Record<string, unknown>) };
-        const compId = String(compObj.componentId || compKey);
-        if (
-          allowedComponentIds &&
-          allowedComponentIds.size > 0 &&
-          !allowedComponentIds.has(compKey) &&
-          !allowedComponentIds.has(compId)
-        ) {
-          continue;
+    if (!pubSections.components) {
+      tp.components = {};
+      tp.annotations = [];
+    } else {
+      if (tp.components && typeof tp.components === 'object') {
+        const nextComponents: Record<string, unknown> = {};
+        for (const [compKey, compVal] of Object.entries(tp.components as Record<string, unknown>)) {
+          if (!compVal || typeof compVal !== 'object') continue;
+          const compObj = { ...(compVal as Record<string, unknown>) };
+          const compId = String(compObj.componentId || compKey);
+          if (
+            allowedComponentIds &&
+            !allowedComponentIds.has(compKey) &&
+            !allowedComponentIds.has(compId)
+          ) {
+            continue;
+          }
+          if (!pubSections.inspectionProcedures) {
+            compObj.inspectionProcedures = '';
+          }
+          if (allowedAttachmentIds && Array.isArray(compObj.attachments)) {
+            compObj.attachments = (compObj.attachments as Record<string, unknown>[]).filter((att) =>
+              allowedAttachmentIds.has(String(att.id || ''))
+            );
+          }
+          nextComponents[compKey] = compObj;
         }
-        if (allowedAttachmentIds && allowedAttachmentIds.size > 0 && Array.isArray(compObj.attachments)) {
-          compObj.attachments = (compObj.attachments as Record<string, unknown>[]).filter((att) =>
-            allowedAttachmentIds.has(String(att.id || ''))
-          );
-        }
-        nextComponents[compKey] = compObj;
+        tp.components = nextComponents;
       }
-      tp.components = nextComponents;
+      if (Array.isArray(tp.annotations) && allowedAttachmentIds) {
+        tp.annotations = (tp.annotations as Record<string, unknown>[]).map((ann) => {
+          if (!Array.isArray(ann.attachments)) return ann;
+          return {
+            ...ann,
+            attachments: (ann.attachments as Record<string, unknown>[]).filter((att) =>
+              allowedAttachmentIds.has(String(att.id || ''))
+            ),
+          };
+        });
+      }
     }
-    if (Array.isArray(tp.annotations) && allowedAttachmentIds && allowedAttachmentIds.size > 0) {
-      tp.annotations = (tp.annotations as Record<string, unknown>[]).map((ann) => {
-        if (!Array.isArray(ann.attachments)) return ann;
-        return {
-          ...ann,
-          attachments: (ann.attachments as Record<string, unknown>[]).filter((att) =>
-            allowedAttachmentIds.has(String(att.id || ''))
-          ),
-        };
-      });
+
+    if (!pubSections.trainingContents) {
+      tp.guidedTrainings = [];
+      tp.faultSimulations = [];
+      tp.assessments = [];
     }
   }
 
   return eq;
+}
+
+function contentMatchesPublicationSections(
+  content: Record<string, unknown>,
+  pubSections: Record<PublicationFieldKey, boolean>
+): boolean {
+  const catId = String(content.categoryId || '').toLowerCase();
+  const catName = String(content.categoryName || '').toLowerCase();
+  const title = String(content.title || '').toLowerCase();
+
+  const isDiagram =
+    catId === 'cat-diagramas' ||
+    /diagrama|esquema|blueprint|schematic/.test(catName) ||
+    /diagrama|esquema|schematic/.test(title);
+  if (isDiagram) return pubSections.diagrams;
+
+  const isManual =
+    catId === 'cat-manuais' ||
+    /manual|cat[aá]logo|catalogo/.test(catName);
+  if (isManual) return pubSections.manuals;
+
+  const isInspection =
+    catId === 'cat-inspecao' ||
+    /inspe[cç][aã]o|checklist|preventiva/.test(catName);
+  if (isInspection) return pubSections.inspectionProcedures;
+
+  const isVideoOnly =
+    catId === 'cat-videos' ||
+    (Boolean(content.videoUrl) &&
+      !String(content.url || '').trim() &&
+      (!Array.isArray(content.attachments) || content.attachments.length === 0));
+  if (isVideoOnly) return pubSections.videos;
+
+  if (catId === 'cat-hidraulica' || /hidr[aá]ulic/.test(catName)) {
+    return pubSections.hydraulicSystem || pubSections.trainingContents || pubSections.diagrams;
+  }
+  if (catId === 'cat-eletrica' || /el[eé]tric/.test(catName)) {
+    return pubSections.electricalSystem || pubSections.trainingContents || pubSections.diagrams;
+  }
+  if (catId === 'cat-operacao' || catId === 'cat-manutencao' || catId === 'cat-treinamentos') {
+    return pubSections.trainingContents || pubSections.manuals || pubSections.inspectionProcedures;
+  }
+
+  return (
+    pubSections.trainingContents ||
+    pubSections.manuals ||
+    pubSections.diagrams ||
+    pubSections.videos ||
+    pubSections.inspectionProcedures
+  );
+}
+
+function buildIsolatedBundleFromDraft(
+  appRec: Record<string, unknown>,
+  store: StoreData
+): {
+  app: Record<string, unknown>;
+  equipment: Record<string, unknown> | null;
+  categories: Record<string, unknown>[];
+  contents: Record<string, unknown>[];
+  allowedFileNames: string[];
+  errorStatus?: number;
+  errorCode?: string;
+  errorMessage?: string;
+} {
+  const appTargetId = String(appRec.targetId || '');
+  const pubSections = normalizePublicationSections(appRec.publicationSections, appRec);
+  const sectionOrder = normalizeSectionOrder(appRec.sectionOrder);
+
+  let scopedEquipment: Record<string, unknown> | null = null;
+  if (appRec.scopeType === 'equipment') {
+    const targetLabelNorm = String(appRec.targetLabel || '').trim().toLowerCase();
+    const rawEq =
+      store.equipment.find((e) => String(e.id || '') === appTargetId) ||
+      store.equipment.find(
+        (e) =>
+          `${String(e.manufacturer || '').trim()} ${String(e.model || '').trim()}`.toLowerCase() ===
+          targetLabelNorm
+      );
+    if (!rawEq || rawEq.hidden === true) {
+      return {
+        app: sanitizeAppForClient(appRec),
+        equipment: null,
+        categories: [],
+        contents: [],
+        allowedFileNames: [],
+        errorStatus: 404,
+        errorCode: 'TARGET_NOT_FOUND',
+        errorMessage: 'Equipamento vinculado não está mais disponível.',
+      };
+    }
+    scopedEquipment = filterIsolatedEquipment(rawEq, appRec);
+  }
+
+  const selectedContentIds = Array.isArray(appRec.selectedContentIds)
+    ? new Set((appRec.selectedContentIds as unknown[]).map(String))
+    : appRec.publicationSections
+    ? new Set<string>()
+    : null;
+  const allowedAttachmentIds = Array.isArray(appRec.allowedAttachmentIds)
+    ? new Set((appRec.allowedAttachmentIds as unknown[]).map(String))
+    : null;
+
+  const filteredContents = store.contents
+    .filter((c) => c.hidden !== true)
+    .filter((c) => {
+      if (selectedContentIds !== null) {
+        return selectedContentIds.has(String(c.id || ''));
+      }
+      if (appRec.scopeType === 'equipment' && scopedEquipment) {
+        const eqModel = String(scopedEquipment.model || '').trim().toLowerCase();
+        return (
+          String(c.equipmentModel || '').trim().toLowerCase() === eqModel ||
+          String(c.categoryName || '').trim().toLowerCase() ===
+            String(scopedEquipment.category || '').trim().toLowerCase()
+        );
+      }
+      if (appRec.scopeType === 'category') {
+        return String(c.categoryId || '') === appTargetId;
+      }
+      if (appRec.scopeType === 'content') {
+        return String(c.id || '') === appTargetId;
+      }
+      return false;
+    })
+    .filter((c) => contentMatchesPublicationSections(c, pubSections))
+    .map((rawContent) => {
+      const c = { ...rawContent };
+      if (!pubSections.videos) {
+        c.videoUrl = '';
+      }
+      if (!pubSections.externalLinks) {
+        c.url = '';
+      }
+      if (allowedAttachmentIds && Array.isArray(c.attachments)) {
+        c.attachments = (c.attachments as Record<string, unknown>[]).filter((att) =>
+          allowedAttachmentIds.has(String(att.id || ''))
+        );
+      }
+      return c;
+    });
+
+  const filteredCategories = store.categories.filter((cat) => {
+    if (cat.hidden === true) return false;
+    if (appRec.scopeType === 'category') return String(cat.id || '') === appTargetId;
+    if (scopedEquipment) {
+      return (
+        String(cat.name || '').trim().toLowerCase() ===
+          String(scopedEquipment.category || '').trim().toLowerCase() ||
+        filteredContents.some((c) => String(c.categoryId || '') === String(cat.id || ''))
+      );
+    }
+    return filteredContents.some((c) => String(c.categoryId || '') === String(cat.id || ''));
+  });
+
+  const baseSanitized = sanitizeAppForClient({
+    ...appRec,
+    publicationCode:
+      appRec.publicationCode ||
+      buildPublicationCode(String(appRec.targetLabel || ''), appTargetId, store.apps),
+    publicationSections: pubSections,
+    sectionOrder,
+    enabledSections: deriveEnabledSectionsFromPublication(pubSections),
+    externalLinks: pubSections.externalLinks
+      ? Array.isArray(appRec.externalLinks)
+        ? appRec.externalLinks
+        : []
+      : [],
+    bannerImageUrl: pubSections.mainImage ? appRec.bannerImageUrl : '',
+  });
+
+  const allowedFiles = new Set<string>();
+  collectAssetFilesFromValue(scopedEquipment, allowedFiles);
+  collectAssetFilesFromValue(filteredContents, allowedFiles);
+  collectAssetFilesFromValue(baseSanitized, allowedFiles);
+
+  return {
+    app: baseSanitized,
+    equipment: scopedEquipment,
+    categories: filteredCategories,
+    contents: filteredContents,
+    allowedFileNames: Array.from(allowedFiles),
+  };
+}
+
+function buildPublishedSnapshot(
+  appRec: Record<string, unknown>,
+  store: StoreData,
+  actorName: string,
+  nextVersion: number,
+  now: string
+): Record<string, unknown> {
+  const built = buildIsolatedBundleFromDraft(appRec, store);
+  const pubSections = normalizePublicationSections(appRec.publicationSections, appRec);
+  const sectionOrder = normalizeSectionOrder(appRec.sectionOrder);
+  const eqData = (appRec.selectedEquipmentData && typeof appRec.selectedEquipmentData === 'object'
+    ? appRec.selectedEquipmentData
+    : {}) as Record<string, unknown>;
+
+  return {
+    version: nextVersion,
+    publishedAt: now,
+    publishedBy: actorName,
+    appName: built.app.appName,
+    shortName: built.app.shortName,
+    subtitle: built.app.subtitle,
+    description: built.app.description,
+    accentColor: built.app.accentColor,
+    themeColor: built.app.themeColor,
+    iconUrl: built.app.iconUrl,
+    bannerImageUrl: built.app.bannerImageUrl,
+    publicationSections: pubSections,
+    sectionOrder,
+    selectedEquipmentData: eqData,
+    selectedContentIds: Array.isArray(appRec.selectedContentIds) ? appRec.selectedContentIds : [],
+    allowedComponentIds: Array.isArray(appRec.allowedComponentIds) ? appRec.allowedComponentIds : [],
+    allowedAttachmentIds: Array.isArray(appRec.allowedAttachmentIds) ? appRec.allowedAttachmentIds : [],
+    selectedGalleryIds: Array.isArray(appRec.selectedGalleryIds) ? appRec.selectedGalleryIds : [],
+    externalLinks: built.app.externalLinks || [],
+    enabledSections: built.app.enabledSections || [],
+    equipment: built.equipment,
+    categories: built.categories,
+    contents: built.contents,
+    allowedFileNames: built.allowedFileNames,
+  };
 }
 
 export function createApiApp(): express.Express {
@@ -1272,12 +1681,22 @@ export function createApiApp(): express.Express {
           return;
         }
         const appRec = store.apps.find((a) => String(a.id || '') === scopePayload.appId);
-        if (!appRec || appRec.published !== true || isAppExpired(appRec)) {
-          res.status(403).json({ error: 'Acesso revogado: aplicativo despublicado ou expirado.' });
+        if (!appRec || !isAppLive(appRec)) {
+          res.status(403).json({ error: 'Acesso revogado: aplicativo despublicado, em rascunho ou expirado.' });
           return;
         }
-        if (!scopePayload.allowedFiles.includes(safeName)) {
-          res.status(403).json({ error: 'Arquivo não autorizado para este aplicativo individual.' });
+        const liveSnapshot =
+          appRec.publishedSnapshot && typeof appRec.publishedSnapshot === 'object'
+            ? (appRec.publishedSnapshot as Record<string, unknown>)
+            : null;
+        const liveAllowedFiles = Array.isArray(liveSnapshot?.allowedFileNames)
+          ? (liveSnapshot.allowedFileNames as unknown[]).map(String)
+          : null;
+        if (
+          !scopePayload.allowedFiles.includes(safeName) ||
+          (liveAllowedFiles && !liveAllowedFiles.includes(safeName))
+        ) {
+          res.status(403).json({ error: 'Arquivo não autorizado ou despublicado neste aplicativo individual.' });
           return;
         }
         authorized = true;
@@ -1410,7 +1829,8 @@ export function createApiApp(): express.Express {
       typeof req.query.themeColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(req.query.themeColor)
         ? req.query.themeColor
         : '#101B2D';
-    const startUrl = rawSlug ? `/apps/${encodeURIComponent(rawSlug)}` : '/';
+    const routePrefix = req.query.prefix === 'apps' ? 'apps' : 'equipment';
+    const startUrl = rawSlug ? `/${routePrefix}/${encodeURIComponent(rawSlug)}` : '/';
 
     res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
     res.json({
@@ -1465,7 +1885,7 @@ export function createApiApp(): express.Express {
 
       const visibleApps = store.apps
         .filter((appRec) => {
-          if (appRec.published !== true || isAppExpired(appRec)) return false;
+          if (!isAppLive(appRec)) return false;
           if (!isAppCreatedByAdmin(appRec, authStore)) return false;
 
           const mode = String(appRec.accessMode || 'public');
@@ -1519,7 +1939,7 @@ export function createApiApp(): express.Express {
   // ============================================================================
   // ISOLATED INDIVIDUAL APP BUNDLE (Public / QR / Authenticated Per App)
   // ============================================================================
-  app.get('/api/public/apps/:slugOrId/bundle', (req, res) => {
+  const handlePublicEquipmentBundle = (req: express.Request, res: express.Response) => {
     try {
       const key = String(req.params.slugOrId || '').trim().toLowerCase();
       const store = ensureStore();
@@ -1539,11 +1959,15 @@ export function createApiApp(): express.Express {
       const isCentralPreview =
         req.query.preview === '1' && Boolean(requestUser && requestUser.role === 'admin');
 
-      if (appRec.published !== true && !isCentralPreview) {
+      const pubStatus = typeof appRec.publicationStatus === 'string' ? appRec.publicationStatus : undefined;
+      if (!isCentralPreview && (appRec.published !== true || (pubStatus && pubStatus !== 'published'))) {
         res.status(403).json({
           ok: false,
-          code: 'APP_REVOKED',
-          error: 'Acesso revogado: este aplicativo foi despublicado pelo administrador.',
+          code: pubStatus === 'draft' ? 'APP_DRAFT' : 'APP_REVOKED',
+          error:
+            pubStatus === 'draft'
+              ? 'Este aplicativo está em rascunho e ainda não foi publicado pelo administrador.'
+              : 'Acesso revogado: este aplicativo foi despublicado pelo administrador.',
         });
         return;
       }
@@ -1564,7 +1988,7 @@ export function createApiApp(): express.Express {
           code: 'AUTH_REQUIRED',
           appName: appRec.appName,
           publicationCode: String(appRec.publicationCode || ''),
-          error: 'Acesso visitante permitido apenas para aplicativos publicados pelo Administrador. Faça login autorizado para continuar.',
+          error: 'Acesso permitido apenas para aplicativos publicados pelo Administrador.',
         });
         return;
       }
@@ -1666,65 +2090,94 @@ export function createApiApp(): express.Express {
         }
       }
 
-      let scopedEquipment: Record<string, unknown> | null = null;
-      if (appRec.scopeType === 'equipment') {
-        const targetLabelNorm = String(appRec.targetLabel || '').trim().toLowerCase();
-        const rawEq =
-          store.equipment.find((e) => String(e.id || '') === appTargetId) ||
-          store.equipment.find(
-            (e) =>
-              `${String(e.manufacturer || '').trim()} ${String(e.model || '').trim()}`.toLowerCase() ===
-              targetLabelNorm
-          );
-        if (!rawEq || rawEq.hidden === true) {
-          res.status(404).json({ ok: false, code: 'TARGET_NOT_FOUND', error: 'Equipamento vinculado não está mais disponível.' });
+      const tamperContentId = typeof req.query.contentId === 'string' ? req.query.contentId.trim() : '';
+
+      // Serve strictly from frozen publishedSnapshot for live client requests (guarantees Draft changes do NOT leak until Admin updates publication!)
+      const snapshot =
+        !isCentralPreview && appRec.publishedSnapshot && typeof appRec.publishedSnapshot === 'object'
+          ? (appRec.publishedSnapshot as Record<string, unknown>)
+          : null;
+
+      if (snapshot) {
+        const snapContents = Array.isArray(snapshot.contents)
+          ? (snapshot.contents as Record<string, unknown>[])
+          : [];
+        if (tamperContentId && !snapContents.some((c) => String(c.id || '') === tamperContentId)) {
+          res.status(403).json({
+            ok: false,
+            code: 'SCOPE_VIOLATION',
+            error: 'Violação de isolamento: conteúdo solicitado não pertence a este aplicativo publicado.',
+          });
           return;
         }
-        scopedEquipment = filterIsolatedEquipment(rawEq, appRec);
-      }
 
-      const selectedContentIds = Array.isArray(appRec.selectedContentIds)
-        ? new Set((appRec.selectedContentIds as unknown[]).map(String))
-        : null;
-      const allowedAttachmentIds = Array.isArray(appRec.allowedAttachmentIds)
-        ? new Set((appRec.allowedAttachmentIds as unknown[]).map(String))
-        : null;
+        const snapEquipment =
+          snapshot.equipment && typeof snapshot.equipment === 'object'
+            ? (snapshot.equipment as Record<string, unknown>)
+            : null;
+        const snapCategories = Array.isArray(snapshot.categories)
+          ? (snapshot.categories as Record<string, unknown>[])
+          : [];
+        const snapAllowedFiles = Array.isArray(snapshot.allowedFileNames)
+          ? (snapshot.allowedFileNames as unknown[]).map(String)
+          : [];
 
-      let filteredContents = store.contents
-        .filter((c) => c.hidden !== true)
-        .filter((c) => {
-          if (selectedContentIds !== null) {
-            return selectedContentIds.has(String(c.id || ''));
-          }
-          if (appRec.scopeType === 'equipment' && scopedEquipment) {
-            const eqModel = String(scopedEquipment.model || '').trim().toLowerCase();
-            return (
-              String(c.equipmentModel || '').trim().toLowerCase() === eqModel ||
-              String(c.categoryName || '').trim().toLowerCase() === String(scopedEquipment.category || '').trim().toLowerCase()
-            );
-          }
-          if (appRec.scopeType === 'category') {
-            return String(c.categoryId || '') === appTargetId;
-          }
-          if (appRec.scopeType === 'content') {
-            return String(c.id || '') === appTargetId;
-          }
-          return false;
-        })
-        .map((c) => {
-          if (!allowedAttachmentIds || allowedAttachmentIds.size === 0 || !Array.isArray(c.attachments)) {
-            return c;
-          }
-          return {
-            ...c,
-            attachments: (c.attachments as Record<string, unknown>[]).filter((att) =>
-              allowedAttachmentIds.has(String(att.id || ''))
-            ),
-          };
+        const liveApp = sanitizeAppForClient({
+          ...appRec,
+          appName: snapshot.appName ?? appRec.appName,
+          shortName: snapshot.shortName ?? appRec.shortName,
+          subtitle: snapshot.subtitle ?? appRec.subtitle,
+          description: snapshot.description ?? appRec.description,
+          accentColor: snapshot.accentColor ?? appRec.accentColor,
+          themeColor: snapshot.themeColor ?? appRec.themeColor,
+          iconUrl: snapshot.iconUrl ?? appRec.iconUrl,
+          bannerImageUrl: snapshot.bannerImageUrl ?? appRec.bannerImageUrl,
+          publicationSections: snapshot.publicationSections ?? appRec.publicationSections,
+          sectionOrder: snapshot.sectionOrder ?? appRec.sectionOrder,
+          selectedEquipmentData: snapshot.selectedEquipmentData ?? appRec.selectedEquipmentData,
+          selectedContentIds: snapshot.selectedContentIds ?? appRec.selectedContentIds,
+          allowedComponentIds: snapshot.allowedComponentIds ?? appRec.allowedComponentIds,
+          allowedAttachmentIds: snapshot.allowedAttachmentIds ?? appRec.allowedAttachmentIds,
+          selectedGalleryIds: snapshot.selectedGalleryIds ?? appRec.selectedGalleryIds,
+          externalLinks: snapshot.externalLinks ?? appRec.externalLinks,
+          enabledSections: snapshot.enabledSections ?? appRec.enabledSections,
+          publishedVersion: snapshot.version ?? appRec.publishedVersion,
+          publishedAt: snapshot.publishedAt ?? appRec.publishedAt,
+          publishedSnapshot: undefined,
         });
 
-      const tamperContentId = typeof req.query.contentId === 'string' ? req.query.contentId.trim() : '';
-      if (tamperContentId && !filteredContents.some((c) => String(c.id || '') === tamperContentId)) {
+        const appScopeToken = signAppScopeToken({
+          appId: String(appRec.id),
+          publicationCode: String(liveApp.publicationCode || ''),
+          scopeType: String(appRec.scopeType || 'equipment'),
+          targetId: appTargetId,
+          allowedFiles: snapAllowedFiles,
+        });
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          app: liveApp,
+          equipment: snapEquipment,
+          categories: snapCategories,
+          contents: snapContents,
+          appScopeToken,
+          serverTime: new Date().toISOString(),
+        });
+        return;
+      }
+
+      // Dynamic evaluation for Admin Preview OR legacy pre-snapshot published records
+      const built = buildIsolatedBundleFromDraft(appRec, store);
+      if (built.errorStatus) {
+        res.status(built.errorStatus).json({
+          ok: false,
+          code: built.errorCode || 'TARGET_NOT_FOUND',
+          error: built.errorMessage || 'Equipamento vinculado não disponível.',
+        });
+        return;
+      }
+
+      if (tamperContentId && !built.contents.some((c) => String(c.id || '') === tamperContentId)) {
         res.status(403).json({
           ok: false,
           code: 'SCOPE_VIOLATION',
@@ -1733,42 +2186,25 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      const filteredCategories = store.categories.filter((cat) => {
-        if (cat.hidden === true) return false;
-        if (appRec.scopeType === 'category') return String(cat.id || '') === appTargetId;
-        if (scopedEquipment) {
-          return String(cat.name || '').trim().toLowerCase() === String(scopedEquipment.category || '').trim().toLowerCase();
-        }
-        return filteredContents.some((c) => String(c.categoryId || '') === String(cat.id || ''));
-      });
-
-      const sanitizedApp = sanitizeAppForClient({
-        ...appRec,
-        publicationCode:
-          appRec.publicationCode ||
-          buildPublicationCode(String(appRec.targetLabel || ''), appTargetId, store.apps),
-      });
-
-      const allowedFiles = new Set<string>();
-      collectAssetFilesFromValue(scopedEquipment, allowedFiles);
-      collectAssetFilesFromValue(filteredContents, allowedFiles);
-      collectAssetFilesFromValue(sanitizedApp, allowedFiles);
-
       const appScopeToken = signAppScopeToken({
         appId: String(appRec.id),
-        publicationCode: String(sanitizedApp.publicationCode || ''),
+        publicationCode: String(built.app.publicationCode || ''),
         scopeType: String(appRec.scopeType || 'equipment'),
         targetId: appTargetId,
-        allowedFiles: Array.from(allowedFiles),
+        allowedFiles: built.allowedFileNames,
       });
+
+      const responseApp = { ...built.app };
+      delete responseApp.publishedSnapshot;
 
       res.setHeader('Cache-Control', 'no-store');
       res.json({
-        app: sanitizedApp,
-        equipment: scopedEquipment,
-        categories: filteredCategories,
-        contents: filteredContents,
+        app: responseApp,
+        equipment: built.equipment,
+        categories: built.categories,
+        contents: built.contents,
         appScopeToken,
+        isPreview: isCentralPreview,
         serverTime: new Date().toISOString(),
       });
     } catch (err) {
@@ -1777,7 +2213,10 @@ export function createApiApp(): express.Express {
         error: err instanceof Error ? err.message : 'Erro ao montar pacote isolado do aplicativo.',
       });
     }
-  });
+  };
+
+  app.get('/api/public/apps/:slugOrId/bundle', handlePublicEquipmentBundle);
+  app.get('/api/public/equipment/:slugOrId', handlePublicEquipmentBundle);
 
   type GitHubLibraryStatusCode =
     | 'connected'
@@ -2313,7 +2752,35 @@ export function createApiApp(): express.Express {
           ? existing.ownerRole
           : user.role;
 
-      const record: Record<string, unknown> = {
+      const saveMode: 'draft' | 'publish' =
+        incoming.saveMode === 'draft' || incoming.publicationStatus === 'draft' || incoming.published === false
+          ? 'draft'
+          : 'publish';
+
+      const pubSections = normalizePublicationSections(
+        incoming.publicationSections ?? existing?.publicationSections,
+        {
+          selectedEquipmentData:
+            incoming.selectedEquipmentData && typeof incoming.selectedEquipmentData === 'object'
+              ? incoming.selectedEquipmentData
+              : existing?.selectedEquipmentData,
+          enabledSections: Array.isArray(incoming.enabledSections)
+            ? incoming.enabledSections
+            : existing?.enabledSections,
+          allowedComponentIds: Array.isArray(incoming.allowedComponentIds)
+            ? incoming.allowedComponentIds
+            : existing?.allowedComponentIds,
+        }
+      );
+      const sectionOrder = normalizeSectionOrder(incoming.sectionOrder ?? existing?.sectionOrder);
+      const derivedEnabled = deriveEnabledSectionsFromPublication(pubSections);
+
+      const draftVersion =
+        typeof incoming.version === 'number' && Number.isFinite(incoming.version) && incoming.version > 0
+          ? incoming.version
+          : (typeof existing?.version === 'number' ? existing.version : 1);
+
+      const baseRecord: Record<string, unknown> = {
         id,
         publicationCode,
         slug: cleanSlug,
@@ -2324,7 +2791,7 @@ export function createApiApp(): express.Express {
         ownerRole: resolvedOwnerRole,
         appName,
         shortName: typeof incoming.shortName === 'string' ? incoming.shortName.trim().slice(0, 12) : (existing?.shortName ?? 'Lion App'),
-        subtitle: typeof incoming.subtitle === 'string' ? incoming.subtitle.trim().slice(0, 120) : (existing?.subtitle ?? 'Technical Training Application'),
+        subtitle: typeof incoming.subtitle === 'string' ? incoming.subtitle.trim().slice(0, 120) : (existing?.subtitle ?? 'Aplicativo Técnico Individual'),
         description: typeof incoming.description === 'string' ? incoming.description.trim().slice(0, 2000) : (existing?.description ?? ''),
         accentColor: typeof incoming.accentColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(incoming.accentColor) ? incoming.accentColor : (existing?.accentColor ?? '#F28C28'),
         themeColor: typeof incoming.themeColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(incoming.themeColor) ? incoming.themeColor : (existing?.themeColor ?? '#101B2D'),
@@ -2337,23 +2804,26 @@ export function createApiApp(): express.Express {
           incoming.selectedEquipmentData && typeof incoming.selectedEquipmentData === 'object'
             ? incoming.selectedEquipmentData
             : existing?.selectedEquipmentData,
+        publicationSections: pubSections,
+        sectionOrder,
         allowedComponentIds: Array.isArray(incoming.allowedComponentIds)
           ? incoming.allowedComponentIds.filter((c): c is string => typeof c === 'string').slice(0, 500)
           : existing?.allowedComponentIds,
         allowedAttachmentIds: Array.isArray(incoming.allowedAttachmentIds)
           ? incoming.allowedAttachmentIds.filter((c): c is string => typeof c === 'string').slice(0, 500)
           : existing?.allowedAttachmentIds,
+        selectedGalleryIds: Array.isArray(incoming.selectedGalleryIds)
+          ? incoming.selectedGalleryIds.filter((c): c is string => typeof c === 'string').slice(0, 200)
+          : existing?.selectedGalleryIds,
         allowedUserIds: Array.isArray(incoming.allowedUserIds)
           ? incoming.allowedUserIds.filter((c): c is string => typeof c === 'string').slice(0, 500)
           : existing?.allowedUserIds,
-        enabledSections: Array.isArray(incoming.enabledSections)
-          ? incoming.enabledSections.filter((s): s is string => typeof s === 'string').slice(0, 20)
-          : existing?.enabledSections,
+        enabledSections:
+          Array.isArray(incoming.enabledSections) && !incoming.publicationSections
+            ? incoming.enabledSections.filter((s): s is string => typeof s === 'string').slice(0, 20)
+            : derivedEnabled,
         externalLinks: sanitizedLinks,
-        version: typeof incoming.version === 'number' && Number.isFinite(incoming.version) && incoming.version > 0
-          ? incoming.version
-          : (typeof existing?.version === 'number' ? existing.version : 1),
-        published: typeof incoming.published === 'boolean' ? incoming.published : (typeof existing?.published === 'boolean' ? existing.published : true),
+        version: draftVersion,
         accessMode,
         allowedRoles: Array.isArray(incoming.allowedRoles)
           ? incoming.allowedRoles.filter((r): r is string => ['admin', 'instructor', 'user', 'student', 'visitor'].includes(String(r)))
@@ -2371,8 +2841,40 @@ export function createApiApp(): express.Express {
         createdAt: typeof existing?.createdAt === 'string' ? existing.createdAt : now,
         accessCount: typeof existing?.accessCount === 'number' ? existing.accessCount : 0,
         lastAccessedAt: existing?.lastAccessedAt,
+        lastEditedAt: now,
         updatedAt: now,
       };
+
+      const actorName = user.name || String(baseRecord.createdBy || 'Admin');
+      let record: Record<string, unknown>;
+      if (saveMode === 'draft') {
+        const hadPublished = Boolean(existing?.published === true && existing?.publishedSnapshot);
+        record = {
+          ...baseRecord,
+          published: typeof existing?.published === 'boolean' ? existing.published : false,
+          publicationStatus:
+            typeof existing?.publicationStatus === 'string' && existing.publicationStatus !== 'draft'
+              ? existing.publicationStatus
+              : 'draft',
+          publishedVersion: typeof existing?.publishedVersion === 'number' ? existing.publishedVersion : 0,
+          publishedAt: existing?.publishedAt,
+          publishedSnapshot: existing?.publishedSnapshot ?? null,
+          hasUnpublishedChanges: hadPublished,
+        };
+      } else {
+        const nextPubVersion =
+          (typeof existing?.publishedVersion === 'number' ? existing.publishedVersion : 0) + 1;
+        const snapshot = buildPublishedSnapshot(baseRecord, store, actorName, nextPubVersion, now);
+        record = {
+          ...baseRecord,
+          published: true,
+          publicationStatus: 'published',
+          publishedVersion: nextPubVersion,
+          publishedAt: now,
+          hasUnpublishedChanges: false,
+          publishedSnapshot: snapshot,
+        };
+      }
 
       if (existingIdx >= 0) {
         store.apps[existingIdx] = record;
@@ -2396,6 +2898,111 @@ export function createApiApp(): express.Express {
       });
     }
   });
+
+  // Explicit Publication Lifecycle Endpoints (Publish / Update Publication / Unpublish / Reactivate / Revoke)
+  const mutateAppPublication = (
+    req: AuthenticatedRequest,
+    res: express.Response,
+    action: 'publish' | 'unpublish' | 'reactivate' | 'revoke'
+  ) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const store = ensureStore();
+      const idx = store.apps.findIndex((a) => String(a.id) === id || String(a.slug) === id);
+      if (idx < 0) {
+        res.status(404).json({ error: 'Aplicativo não encontrado.' });
+        return;
+      }
+      const existing = store.apps[idx];
+      const user = req.authUser!;
+      if (user.role !== 'admin') {
+        const perms = getInstructorScope(user);
+        if (!perms.canGenerateApps || String(existing.ownerId || '') !== user.id) {
+          res.status(403).json({ error: 'Apenas o administrador autorizado pode alterar o status de publicação.' });
+          return;
+        }
+      }
+
+      const now = new Date().toISOString();
+      let updated: Record<string, unknown>;
+
+      if (action === 'publish') {
+        const nextPubVersion =
+          (typeof existing.publishedVersion === 'number' ? existing.publishedVersion : 0) + 1;
+        const snapshot = buildPublishedSnapshot(existing, store, user.name || 'Admin', nextPubVersion, now);
+        updated = {
+          ...existing,
+          published: true,
+          publicationStatus: 'published',
+          publishedVersion: nextPubVersion,
+          publishedAt: now,
+          hasUnpublishedChanges: false,
+          publishedSnapshot: snapshot,
+          updatedAt: now,
+        };
+      } else if (action === 'unpublish') {
+        updated = {
+          ...existing,
+          published: false,
+          publicationStatus: 'unpublished',
+          updatedAt: now,
+        };
+      } else if (action === 'reactivate') {
+        const hasSnap = Boolean(existing.publishedSnapshot && typeof existing.publishedSnapshot === 'object');
+        const nextPubVersion =
+          typeof existing.publishedVersion === 'number' && existing.publishedVersion > 0
+            ? existing.publishedVersion
+            : 1;
+        const snapshot = hasSnap
+          ? existing.publishedSnapshot
+          : buildPublishedSnapshot(existing, store, user.name || 'Admin', nextPubVersion, now);
+        updated = {
+          ...existing,
+          published: true,
+          publicationStatus: 'published',
+          publishedVersion: nextPubVersion,
+          publishedAt: existing.publishedAt || now,
+          expiresAt: undefined,
+          publishedSnapshot: snapshot,
+          updatedAt: now,
+        };
+      } else {
+        updated = {
+          ...existing,
+          published: false,
+          publicationStatus: 'revoked',
+          publishedSnapshot: null,
+          updatedAt: now,
+        };
+      }
+
+      store.apps[idx] = updated;
+      writeStore(store);
+
+      if (githubStorageService.isConfigured()) {
+        githubStorageService.syncStore(store, `Publicação (${action}): ${String(updated.appName || id)}`).catch(() => {});
+      }
+
+      res.json({ ok: true, app: sanitizeAppForClient(updated) });
+    } catch (error) {
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Erro ao atualizar publicação do aplicativo.',
+      });
+    }
+  };
+
+  app.post('/api/apps/:id/publish', requireCentralAccess, (req: AuthenticatedRequest, res) =>
+    mutateAppPublication(req, res, 'publish')
+  );
+  app.post('/api/apps/:id/unpublish', requireCentralAccess, (req: AuthenticatedRequest, res) =>
+    mutateAppPublication(req, res, 'unpublish')
+  );
+  app.post('/api/apps/:id/reactivate', requireCentralAccess, (req: AuthenticatedRequest, res) =>
+    mutateAppPublication(req, res, 'reactivate')
+  );
+  app.post('/api/apps/:id/revoke', requireCentralAccess, (req: AuthenticatedRequest, res) =>
+    mutateAppPublication(req, res, 'revoke')
+  );
 
   app.delete('/api/apps/:id', requireCentralAccess, (req: AuthenticatedRequest, res) => {
     const id = String(req.params.id || '').trim();
@@ -2431,8 +3038,8 @@ export function createApiApp(): express.Express {
     }
 
     const appRec = store.apps[idx];
-    if (appRec.published !== true || isAppExpired(appRec)) {
-      res.status(403).json({ error: 'Aplicativo despublicado ou expirado.' });
+    if (!isAppLive(appRec)) {
+      res.status(403).json({ error: 'Aplicativo em rascunho, despublicado ou expirado.' });
       return;
     }
 

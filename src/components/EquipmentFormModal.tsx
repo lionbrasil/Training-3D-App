@@ -1,7 +1,23 @@
 import React, { useState } from 'react';
-import { Box, EyeOff, Image as ImageIcon, Sparkles, Trash2, Truck, Upload, X } from 'lucide-react';
-import { EquipmentModel, Model3DAsset } from '../types/mining';
-import { IMG_CAT_793, IMG_HITACHI_EX1200, IMG_HYDRAULIC_CUTAWAY } from '../constants/defaults';
+import {
+  Box,
+  ChevronDown,
+  ChevronUp,
+  EyeOff,
+  Image as ImageIcon,
+  Plus,
+  Sparkles,
+  Trash2,
+  Truck,
+  Upload,
+  X,
+} from 'lucide-react';
+import {
+  EquipmentGalleryImage,
+  EquipmentModel,
+  EquipmentSubsystemSpecs,
+  Model3DAsset,
+} from '../types/mining';
 import { sanitizeTextInput, validateUploadedFile } from '../utils/security';
 import { saveBinary3DAssetLocal } from '../db/indexedDb';
 import { getAuthBearerToken } from '../services/authService';
@@ -13,6 +29,15 @@ interface EquipmentFormModalProps {
   onNotify: (msg: string, type?: 'success' | 'error' | 'info') => void;
   onOpenAiImageStudio?: (initialImage?: string, onSelectGenerated?: (dataUrl: string) => void) => void;
 }
+
+const cleanInitSpec = (val?: string): string => {
+  if (!val) return '';
+  const lower = val.trim().toLowerCase();
+  if (lower === 'não informado' || lower === 'nao informado' || lower === 'não cadastrado') {
+    return '';
+  }
+  return val;
+};
 
 export const EquipmentFormModal: React.FC<EquipmentFormModalProps> = ({
   initialEquipment,
@@ -28,11 +53,29 @@ export const EquipmentFormModal: React.FC<EquipmentFormModalProps> = ({
     initialEquipment?.model3DType || 'excavator'
   );
   const [image, setImage] = useState(initialEquipment?.image || '');
-  const [operatingWeight, setOperatingWeight] = useState(initialEquipment?.operatingWeight || '');
-  const [enginePower, setEnginePower] = useState(initialEquipment?.enginePower || '');
-  const [bucketOrPayload, setBucketOrPayload] = useState(initialEquipment?.bucketOrPayload || '');
-  const [hydraulicPressure, setHydraulicPressure] = useState(initialEquipment?.hydraulicPressure || '');
-  const [description, setDescription] = useState(initialEquipment?.description || '');
+  const [operatingWeight, setOperatingWeight] = useState(cleanInitSpec(initialEquipment?.operatingWeight));
+  const [enginePower, setEnginePower] = useState(cleanInitSpec(initialEquipment?.enginePower));
+  const [bucketOrPayload, setBucketOrPayload] = useState(cleanInitSpec(initialEquipment?.bucketOrPayload));
+  const [hydraulicPressure, setHydraulicPressure] = useState(cleanInitSpec(initialEquipment?.hydraulicPressure));
+  const [description, setDescription] = useState(cleanInitSpec(initialEquipment?.description));
+  const [subsystems, setSubsystems] = useState<EquipmentSubsystemSpecs>({
+    generalInfo: cleanInitSpec(initialEquipment?.subsystems?.generalInfo),
+    engine: cleanInitSpec(initialEquipment?.subsystems?.engine),
+    hydraulicSystem: cleanInitSpec(initialEquipment?.subsystems?.hydraulicSystem),
+    electricalSystem: cleanInitSpec(initialEquipment?.subsystems?.electricalSystem),
+    coolingSystem: cleanInitSpec(initialEquipment?.subsystems?.coolingSystem),
+    undercarriage: cleanInitSpec(initialEquipment?.subsystems?.undercarriage),
+    inspectionProcedures: cleanInitSpec(initialEquipment?.subsystems?.inspectionProcedures),
+  });
+  const [galleryImages, setGalleryImages] = useState<EquipmentGalleryImage[]>(
+    initialEquipment?.galleryImages || []
+  );
+  const [showAdvancedSections, setShowAdvancedSections] = useState<boolean>(() =>
+    Boolean(
+      initialEquipment?.subsystems &&
+        Object.values(initialEquipment.subsystems).some((v) => Boolean(v && v.trim()))
+    ) || Boolean(initialEquipment?.galleryImages?.length)
+  );
   const [hidden, setHidden] = useState<boolean>(Boolean(initialEquipment?.hidden));
   const [model3DAssets, setModel3DAssets] = useState<Model3DAsset[]>(
     initialEquipment?.model3DAssets || []
@@ -55,6 +98,35 @@ export const EquipmentFormModal: React.FC<EquipmentFormModalProps> = ({
     const reader = new FileReader();
     reader.onload = () => setImage(String(reader.result || ''));
     reader.readAsDataURL(file);
+  };
+
+  const handleGalleryUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    files.slice(0, 12).forEach((file, idx) => {
+      const check = validateUploadedFile(file, 'image');
+      if (!check.ok) {
+        onNotify(check.error || `Imagem "${file.name}" inválida.`, 'error');
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const url = String(reader.result || '');
+        if (!url) return;
+        setGalleryImages((prev) => [
+          ...prev,
+          {
+            id: `gal-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+            title: file.name.replace(/\.[^.]+$/, ''),
+            url,
+            addedAt: new Date().toISOString(),
+          },
+        ]);
+      };
+      reader.readAsDataURL(file);
+    });
   };
 
   const handle3DFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -165,12 +237,15 @@ export const EquipmentFormModal: React.FC<EquipmentFormModalProps> = ({
       return;
     }
 
-    const fallbackImg =
-      model3DType === 'haul_truck'
-        ? IMG_CAT_793
-        : model3DType === 'hydraulic_unit'
-        ? IMG_HYDRAULIC_CUTAWAY
-        : IMG_HITACHI_EX1200;
+    const sanitizedSubsystems: EquipmentSubsystemSpecs = {
+      generalInfo: sanitizeTextInput(subsystems.generalInfo || '', 2500),
+      engine: sanitizeTextInput(subsystems.engine || '', 2500),
+      hydraulicSystem: sanitizeTextInput(subsystems.hydraulicSystem || '', 2500),
+      electricalSystem: sanitizeTextInput(subsystems.electricalSystem || '', 2500),
+      coolingSystem: sanitizeTextInput(subsystems.coolingSystem || '', 2500),
+      undercarriage: sanitizeTextInput(subsystems.undercarriage || '', 2500),
+      inspectionProcedures: sanitizeTextInput(subsystems.inspectionProcedures || '', 2500),
+    };
 
     onSave({
       id: initialEquipment?.id || `eq-${cleanMfg.toLowerCase()}-${cleanModel.toLowerCase()}-${Date.now()}`,
@@ -178,23 +253,31 @@ export const EquipmentFormModal: React.FC<EquipmentFormModalProps> = ({
       model: cleanModel,
       category: sanitizeTextInput(category, 80) || 'Equipamento Pesado',
       model3DType,
-      image: image || fallbackImg,
-      operatingWeight: sanitizeTextInput(operatingWeight, 60) || 'Não informado',
-      enginePower: sanitizeTextInput(enginePower, 60) || 'Não informado',
-      bucketOrPayload: sanitizeTextInput(bucketOrPayload, 60) || 'Não informado',
-      hydraulicPressure: sanitizeTextInput(hydraulicPressure, 60) || 'Não informado',
-      description: sanitizeTextInput(description, 1500),
+      image: image.trim(),
+      operatingWeight: sanitizeTextInput(operatingWeight, 80),
+      enginePower: sanitizeTextInput(enginePower, 80),
+      bucketOrPayload: sanitizeTextInput(bucketOrPayload, 80),
+      hydraulicPressure: sanitizeTextInput(hydraulicPressure, 80),
+      description: sanitizeTextInput(description, 2000),
+      subsystems: sanitizedSubsystems,
+      galleryImages,
       updatedAt: new Date().toISOString(),
       hidden,
       model3DAssets,
       active3DAssetId,
+      hideDefaultProceduralModel: initialEquipment?.hideDefaultProceduralModel,
       scene3DImages: initialEquipment?.scene3DImages,
+      trainingProject: initialEquipment?.trainingProject,
     });
+  };
+
+  const updateSubsystem = (key: keyof EquipmentSubsystemSpecs, value: string) => {
+    setSubsystems((prev) => ({ ...prev, [key]: value }));
   };
 
   return (
     <div className="fixed inset-0 z-50 bg-black/65 flex items-end sm:items-center justify-center p-0 sm:p-4 overflow-y-auto">
-      <div className="bg-white dark:bg-[#131E2E] w-full max-w-xl rounded-t-3xl sm:rounded-2xl border border-slate-200 dark:border-[#2A394E] shadow-2xl overflow-hidden my-0 sm:my-auto max-h-[94vh] flex flex-col">
+      <div className="bg-white dark:bg-[#131E2E] w-full max-w-2xl rounded-t-3xl sm:rounded-2xl border border-slate-200 dark:border-[#2A394E] shadow-2xl overflow-hidden my-0 sm:my-auto max-h-[94vh] flex flex-col">
         <div className="bg-[#101B2D] dark:bg-[#0E1726] text-white px-5 sm:px-6 py-4 flex items-center justify-between border-b border-transparent dark:border-[#2A394E] shrink-0">
           <div className="flex items-center gap-2.5">
             <Truck className="w-5 h-5 text-[#F28C28]" />
@@ -206,7 +289,7 @@ export const EquipmentFormModal: React.FC<EquipmentFormModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Fechar"
-            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg hover:bg-white/10 cursor-pointer"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg hover:bg-white/10 cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
@@ -276,7 +359,7 @@ export const EquipmentFormModal: React.FC<EquipmentFormModalProps> = ({
               <input
                 value={operatingWeight}
                 onChange={(e) => setOperatingWeight(e.target.value)}
-                placeholder="Ex: 117.000 kg"
+                placeholder="Ex: 117.000 kg (deixe vazio se não cadastrado)"
                 className="w-full px-3 py-2.5 rounded-lg border border-slate-300 dark:border-[#2A394E] bg-white dark:bg-[#1B2738] text-base sm:text-sm text-[#101B2D] dark:text-[#E9EDF2]"
               />
             </div>
@@ -317,14 +400,182 @@ export const EquipmentFormModal: React.FC<EquipmentFormModalProps> = ({
 
           <div>
             <label className="block text-xs font-semibold text-[#101B2D] dark:text-[#E9EDF2] mb-1">
-              Descrição Técnica Geral
+              Descrição Técnica / Informações Gerais
             </label>
             <textarea
               rows={2}
               value={description}
               onChange={(e) => setDescription(e.target.value)}
+              placeholder="Informações gerais reais do equipamento (campos em branco não serão exibidos ao cliente)."
               className="w-full px-3 py-2.5 rounded-lg border border-slate-300 dark:border-[#2A394E] bg-white dark:bg-[#1B2738] text-base sm:text-sm text-[#101B2D] dark:text-[#E9EDF2]"
             />
+          </div>
+
+          {/* Expandable Subsystems & Gallery */}
+          <div className="rounded-xl border border-slate-200 dark:border-[#2A394E] bg-slate-50 dark:bg-[#1B2738] overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setShowAdvancedSections((v) => !v)}
+              className="w-full min-h-[48px] px-4 py-2.5 flex items-center justify-between text-left text-xs font-bold text-[#101B2D] dark:text-[#E9EDF2] hover:bg-slate-100 dark:hover:bg-[#202A36] cursor-pointer"
+            >
+              <span>Sistemas Técnicos, Inspeção e Galeria ({galleryImages.length} fotos)</span>
+              {showAdvancedSections ? (
+                <ChevronUp className="w-4 h-4 text-[#F28C28]" />
+              ) : (
+                <ChevronDown className="w-4 h-4 text-[#F28C28]" />
+              )}
+            </button>
+
+            {showAdvancedSections && (
+              <div className="p-4 pt-2 border-t border-slate-200 dark:border-[#2A394E] space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-[#9FB0C7] mb-1">
+                      Motor
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={subsystems.engine || ''}
+                      onChange={(e) => updateSubsystem('engine', e.target.value)}
+                      placeholder="Ex: Cummins QSK23, 12 cilindros, rotação nominal..."
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-[#2A394E] bg-white dark:bg-[#131E2E] text-xs text-[#101B2D] dark:text-[#E9EDF2]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-[#9FB0C7] mb-1">
+                      Sistema Hidráulico
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={subsystems.hydraulicSystem || ''}
+                      onChange={(e) => updateSubsystem('hydraulicSystem', e.target.value)}
+                      placeholder="Bombas principais, vazão, pressões de alívio, tanques..."
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-[#2A394E] bg-white dark:bg-[#131E2E] text-xs text-[#101B2D] dark:text-[#E9EDF2]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-[#9FB0C7] mb-1">
+                      Sistema Elétrico
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={subsystems.electricalSystem || ''}
+                      onChange={(e) => updateSubsystem('electricalSystem', e.target.value)}
+                      placeholder="Tensão 24V, alternador, baterias, módulos ECM/MC..."
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-[#2A394E] bg-white dark:bg-[#131E2E] text-xs text-[#101B2D] dark:text-[#E9EDF2]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-[#9FB0C7] mb-1">
+                      Sistema de Arrefecimento
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={subsystems.coolingSystem || ''}
+                      onChange={(e) => updateSubsystem('coolingSystem', e.target.value)}
+                      placeholder="Radiador, intercooler, capacidade de líquido, ventilador..."
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-[#2A394E] bg-white dark:bg-[#131E2E] text-xs text-[#101B2D] dark:text-[#E9EDF2]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-[#9FB0C7] mb-1">
+                      Material Rodante / Chassi
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={subsystems.undercarriage || ''}
+                      onChange={(e) => updateSubsystem('undercarriage', e.target.value)}
+                      placeholder="Esteiras, sapatas, roletes, redutores de deslocamento..."
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-[#2A394E] bg-white dark:bg-[#131E2E] text-xs text-[#101B2D] dark:text-[#E9EDF2]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-[#9FB0C7] mb-1">
+                      Procedimentos de Inspeção
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={subsystems.inspectionProcedures || ''}
+                      onChange={(e) => updateSubsystem('inspectionProcedures', e.target.value)}
+                      placeholder="Checklist pré-operação, pontos de lubrificação e segurança..."
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-[#2A394E] bg-white dark:bg-[#131E2E] text-xs text-[#101B2D] dark:text-[#E9EDF2]"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 dark:text-[#9FB0C7] mb-1">
+                    Notas Gerais Adicionais (Informações Gerais)
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={subsystems.generalInfo || ''}
+                    onChange={(e) => updateSubsystem('generalInfo', e.target.value)}
+                    placeholder="Aplicação em mina, dimensões gerais, observações operacionais..."
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-[#2A394E] bg-white dark:bg-[#131E2E] text-xs text-[#101B2D] dark:text-[#E9EDF2]"
+                  />
+                </div>
+
+                {/* Gallery Images */}
+                <div className="pt-2 border-t border-slate-200 dark:border-[#2A394E] space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold text-[#101B2D] dark:text-[#E9EDF2]">
+                      Galeria de Imagens do Equipamento ({galleryImages.length})
+                    </span>
+                    <label className="min-h-[38px] px-3 py-1.5 rounded-lg bg-[#101B2D] dark:bg-[#202A36] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer">
+                      <Plus className="w-3.5 h-3.5 text-[#F28C28]" />
+                      Adicionar Fotos à Galeria
+                      <input
+                        type="file"
+                        accept="image/*"
+                        multiple
+                        onChange={handleGalleryUpload}
+                        className="hidden"
+                      />
+                    </label>
+                  </div>
+                  {galleryImages.length > 0 && (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                      {galleryImages.map((g) => (
+                        <div
+                          key={g.id}
+                          className="rounded-lg border border-slate-200 dark:border-[#2A394E] bg-white dark:bg-[#131E2E] overflow-hidden"
+                        >
+                          <img
+                            src={g.url}
+                            alt={g.title}
+                            className="w-full h-20 object-cover bg-[#101B2D]"
+                          />
+                          <div className="p-1.5 flex items-center justify-between gap-1">
+                            <input
+                              value={g.title}
+                              onChange={(e) =>
+                                setGalleryImages((prev) =>
+                                  prev.map((item) =>
+                                    item.id === g.id ? { ...item, title: e.target.value } : item
+                                  )
+                                )
+                              }
+                              className="min-w-0 flex-1 text-[11px] bg-transparent text-[#101B2D] dark:text-[#E9EDF2] focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setGalleryImages((prev) => prev.filter((item) => item.id !== g.id))
+                              }
+                              className="p-1 text-red-500 hover:bg-red-50 dark:hover:bg-red-950/30 rounded cursor-pointer"
+                              aria-label="Remover imagem da galeria"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Image Preview & Upload / AI */}
@@ -343,10 +594,10 @@ export const EquipmentFormModal: React.FC<EquipmentFormModalProps> = ({
               )}
               <div className="min-w-0 flex-1">
                 <span className="text-xs font-semibold text-[#101B2D] dark:text-[#E9EDF2] block">
-                  Fotografia do Equipamento
+                  Imagem Principal do Equipamento
                 </span>
                 <span className="text-[11px] text-slate-500 dark:text-[#9FB0C7]">
-                  {image ? 'Foto personalizada vinculada' : 'Foto padrão da classe será aplicada'}
+                  {image ? 'Foto cadastrada pelo administrador' : 'Nenhuma imagem cadastrada (não será exibida ao cliente)'}
                 </span>
               </div>
             </div>
@@ -354,7 +605,7 @@ export const EquipmentFormModal: React.FC<EquipmentFormModalProps> = ({
             <div className="flex flex-wrap gap-2">
               <label className="flex-1 min-h-[44px] px-3 py-2 rounded-lg bg-white dark:bg-[#131E2E] border border-slate-300 dark:border-[#2A394E] text-xs font-semibold text-[#101B2D] dark:text-[#E9EDF2] hover:border-[#F28C28] inline-flex items-center justify-center gap-1.5 cursor-pointer">
                 <ImageIcon className="w-4 h-4 text-[#F28C28]" />
-                Enviar Foto / Galeria
+                Enviar Foto Principal
                 <input type="file" accept="image/*" onChange={handlePhotoUpload} className="hidden" />
               </label>
 
@@ -391,7 +642,7 @@ export const EquipmentFormModal: React.FC<EquipmentFormModalProps> = ({
                   Arquivos 3D Personalizados ({model3DAssets.filter((a) => a.id !== 'default-procedural-3d').length})
                 </span>
               </div>
-              <label className="min-h-[38px] px-3 py-1.5 rounded-lg bg-[#101B2D] dark:bg-[#202A36] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer">
+              <label className="min-h-[40px] px-3 py-1.5 rounded-lg bg-[#101B2D] dark:bg-[#202A36] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer">
                 <Upload className="w-3.5 h-3.5 text-[#F28C28]" />
                 {uploading3dPct !== null
                   ? `Enviando (${uploading3dPct}%)...`

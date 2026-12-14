@@ -88,6 +88,7 @@ import {
   loadAppAccessLogsLocal,
   loadScopedAppsLocal,
   markEx1200PrototypeDismissed,
+  mutateAppPublicationStatus,
   normalizeScopedApp,
   persistAppToServer,
   saveAppAccessLogsLocal,
@@ -200,7 +201,7 @@ const ANONYMOUS_SESSION: UserSession = {
 
 function getRouteSlugFromLocation(): string {
   if (typeof window === 'undefined') return '';
-  const pathMatch = window.location.pathname.match(/^\/apps\/([^/?#]+)/i);
+  const pathMatch = window.location.pathname.match(/^\/(?:equipment|apps)\/([^/?#]+)/i);
   if (pathMatch?.[1]) {
     return decodeURIComponent(pathMatch[1]).trim().toLowerCase();
   }
@@ -1860,7 +1861,10 @@ export default function App() {
   };
 
   const handleSaveScopedApp = useCallback(
-    async (pkg: ScopedAppPackage) => {
+    async (
+      pkg: ScopedAppPackage,
+      saveMode: 'draft' | 'publish' = pkg.published ? 'publish' : 'draft'
+    ): Promise<ScopedAppPackage> => {
       const normalized = normalizeScopedApp({
         ...pkg,
         ownerId: pkg.ownerId || session.id,
@@ -1882,7 +1886,7 @@ export default function App() {
         }
       }
 
-      const savedOnServer = await persistAppToServer(normalized);
+      const savedOnServer = await persistAppToServer(normalized, saveMode);
 
       setScopedApps((prev) => {
         const exists = prev.some((a) => a.id === savedOnServer.id);
@@ -1908,9 +1912,10 @@ export default function App() {
         }).catch(() => {});
       }
       await recordAudit(
-        'App Mobile atualizado',
-        `${savedOnServer.appName} (/apps/${savedOnServer.slug})`
+        saveMode === 'publish' ? 'Aplicativo publicado/atualizado' : 'Rascunho de aplicativo salvo',
+        `${savedOnServer.appName} (/equipment/${savedOnServer.slug})`
       );
+      return savedOnServer;
     },
     [
       session.id,
@@ -1924,6 +1929,47 @@ export default function App() {
       appConfig,
       recordAudit,
     ]
+  );
+
+  const handleMutateAppPublication = useCallback(
+    async (
+      appId: string,
+      action: 'publish' | 'unpublish' | 'reactivate' | 'revoke'
+    ) => {
+      const updated = await mutateAppPublicationStatus(appId, action);
+      setScopedApps((prev) => {
+        const exists = prev.some((a) => a.id === updated.id);
+        const next = exists
+          ? prev.map((a) => (a.id === updated.id ? updated : a))
+          : [updated, ...prev];
+        saveScopedAppsLocal(next);
+        return next;
+      });
+      if (firebaseAuth.currentUser?.emailVerified) {
+        syncScopedAppPublicationToFirestore({
+          id: updated.id,
+          publicationCode: updated.publicationCode,
+          slug: updated.slug,
+          scopeType: updated.scopeType,
+          targetId: updated.targetId,
+          published: updated.published,
+          accessMode: updated.accessMode,
+          allowedContentIds: updated.selectedContentIds || [],
+          allowed3DAssetIds: updated.selectedEquipmentData?.selected3DAssetIds || [],
+          allowedRoles: updated.allowedRoles.map(String),
+        }).catch(() => {});
+      }
+      const actionLabel =
+        action === 'publish'
+          ? 'Aplicativo publicado/atualizado'
+          : action === 'unpublish'
+          ? 'Aplicativo despublicado'
+          : action === 'reactivate'
+          ? 'Link do aplicativo reativado'
+          : 'Link do aplicativo revogado';
+      await recordAudit(actionLabel, `${updated.appName} (/equipment/${updated.slug})`);
+    },
+    [recordAudit]
   );
 
   const handleDeleteScopedApp = useCallback(
@@ -1945,9 +1991,15 @@ export default function App() {
 
   const handleLaunchApp = useCallback((pkg: ScopedAppPackage, previewMode = false) => {
     setLaunchedAppState({ pkg, previewMode });
-    void fetchIsolatedAppBundle(pkg.slug, { preview: previewMode });
+    if (pkg.published || previewMode) {
+      void fetchIsolatedAppBundle(pkg.slug, { preview: previewMode });
+    }
     if (!previewMode && typeof window !== 'undefined' && window.history.pushState) {
-      window.history.pushState({ appSlug: pkg.slug }, '', `/apps/${encodeURIComponent(pkg.slug)}`);
+      window.history.pushState(
+        { appSlug: pkg.slug },
+        '',
+        `/equipment/${encodeURIComponent(pkg.slug)}`
+      );
     }
   }, []);
 
@@ -1963,7 +2015,11 @@ export default function App() {
     const clean = slugToOpen.trim().toLowerCase();
     if (!clean) return;
     if (typeof window !== 'undefined' && window.history.pushState) {
-      window.history.pushState({ appSlug: clean, visitorPortal: true }, '', `/apps/${encodeURIComponent(clean)}`);
+      window.history.pushState(
+        { appSlug: clean, visitorPortal: true },
+        '',
+        `/equipment/${encodeURIComponent(clean)}`
+      );
     }
     setDirectIsolatedSlug(clean);
   }, []);
@@ -2097,7 +2153,9 @@ export default function App() {
               </span>
             )}
             <h1 className="font-display text-lg font-bold text-white">
-              {isolatedState.code === 'APP_REVOKED'
+              {isolatedState.code === 'APP_DRAFT'
+                ? 'Aplicativo em Rascunho / Não Publicado'
+                : isolatedState.code === 'APP_REVOKED'
                 ? 'Aplicativo Despublicado / Revogado'
                 : isolatedState.code === 'SCOPE_VIOLATION'
                 ? 'Violação de Escopo Detectada'
@@ -2122,13 +2180,13 @@ export default function App() {
                 Trocar Conta / Sair
               </button>
             )}
-            {!canAccessCentralPlatform(session.role) && (
+            {canAccessCentralPlatform(session.role) && (
               <button
                 type="button"
                 onClick={handleReturnToVisitorPortal}
                 className="w-full min-h-[40px] rounded-xl border border-[#2A394E] text-xs font-semibold text-slate-300 hover:text-white cursor-pointer"
               >
-                Voltar aos Apps Publicados
+                Voltar ao Painel Central
               </button>
             )}
           </div>
@@ -2149,10 +2207,10 @@ export default function App() {
           isPreviewMode={false}
           deviceMode={deviceMode}
           onExitApp={() => {}}
-          onBackToVisitorPortal={handleReturnToVisitorPortal}
-          backButtonLabel={
-            canAccessCentralPlatform(session.role) ? 'Painel Central' : 'Apps Publicados'
+          onBackToVisitorPortal={
+            canAccessCentralPlatform(session.role) ? handleReturnToVisitorPortal : undefined
           }
+          backButtonLabel="Painel Central"
           onUpdateEquipment={async () => {}}
           onOpenDetail={setDetailContent}
           onNotify={notify}
@@ -3666,6 +3724,11 @@ export default function App() {
             accentColor={appConfig.accentColor}
             canManageApps={perms.canGenerateScopedApp}
             onSaveApp={handleSaveScopedApp}
+            onMutatePublication={handleMutateAppPublication}
+            onEditEquipment={(eq) => {
+              setEditingEquipment(eq);
+              setEquipmentFormOpen(true);
+            }}
             onDeleteApp={handleDeleteScopedApp}
             onLaunchApp={handleLaunchApp}
             onOpenEquipment={(eq) => {
@@ -3792,7 +3855,7 @@ export default function App() {
                         App Builder — Gerador de Aplicativos Móveis
                       </h3>
                       <p className="text-xs text-slate-600 dark:text-[#9FB0C7] mt-1 leading-relaxed">
-                        Crie aplicativos individuais instaláveis com QR Code exclusivo, links /apps/:nome, manuais offline e visualizador 3D completo.
+                        Crie aplicativos individuais instaláveis com QR Code exclusivo, links /equipment/:nome, manuais offline e visualizador 3D completo.
                       </p>
                     </div>
                   </button>

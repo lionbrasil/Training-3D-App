@@ -513,6 +513,24 @@ export interface Equipment3DTrainingProject {
   updatedAt: string;
 }
 
+export interface EquipmentGalleryImage {
+  id: string;
+  title: string;
+  url: string;
+  angle?: string;
+  addedAt: string;
+}
+
+export interface EquipmentSubsystemSpecs {
+  generalInfo?: string;
+  engine?: string;
+  hydraulicSystem?: string;
+  electricalSystem?: string;
+  coolingSystem?: string;
+  undercarriage?: string;
+  inspectionProcedures?: string;
+}
+
 export interface EquipmentModel {
   id: string;
   manufacturer: string;
@@ -525,6 +543,8 @@ export interface EquipmentModel {
   bucketOrPayload: string;
   hydraulicPressure: string;
   description: string;
+  subsystems?: EquipmentSubsystemSpecs;
+  galleryImages?: EquipmentGalleryImage[];
   updatedAt: string;
   hidden?: boolean;
   model3DAssets?: Model3DAsset[];
@@ -609,12 +629,82 @@ export type EquipmentSpecFieldKey =
   | 'bucketOrPayload'
   | 'hydraulicPressure';
 
+export type PublicationStatus = 'draft' | 'published' | 'unpublished' | 'revoked';
+
+export type EquipmentPublicationFieldKey =
+  | 'mainImage'
+  | 'model3d'
+  | 'generalInfo'
+  | 'technicalSpecs'
+  | 'engine'
+  | 'hydraulicSystem'
+  | 'electricalSystem'
+  | 'coolingSystem'
+  | 'undercarriage'
+  | 'components'
+  | 'diagrams'
+  | 'manuals'
+  | 'videos'
+  | 'inspectionProcedures'
+  | 'trainingContents'
+  | 'externalLinks'
+  | 'imageGallery';
+
+export type EquipmentPublicationSections = Record<EquipmentPublicationFieldKey, boolean>;
+
+export const ALL_EQUIPMENT_PUBLICATION_FIELDS: EquipmentPublicationFieldKey[] = [
+  'mainImage',
+  'model3d',
+  'generalInfo',
+  'technicalSpecs',
+  'engine',
+  'hydraulicSystem',
+  'electricalSystem',
+  'coolingSystem',
+  'undercarriage',
+  'components',
+  'diagrams',
+  'manuals',
+  'videos',
+  'inspectionProcedures',
+  'trainingContents',
+  'externalLinks',
+  'imageGallery',
+];
+
 export interface ScopedEquipmentDataSelection {
   specFields: EquipmentSpecFieldKey[];
   includeDescription: boolean;
   includePhoto: boolean;
   include3DModel: boolean;
   selected3DAssetIds: string[];
+}
+
+export interface EquipmentPublishedSnapshot {
+  version: number;
+  publishedAt: string;
+  publishedBy: string;
+  appName: string;
+  shortName: string;
+  subtitle?: string;
+  description: string;
+  accentColor: string;
+  themeColor?: string;
+  iconUrl?: string;
+  bannerImageUrl?: string;
+  publicationSections: EquipmentPublicationSections;
+  sectionOrder: EquipmentPublicationFieldKey[];
+  selectedEquipmentData: ScopedEquipmentDataSelection;
+  selectedContentIds: string[];
+  allowedComponentIds: string[];
+  allowedAttachmentIds: string[];
+  selectedGalleryIds: string[];
+  externalLinks: AppExternalLinkItem[];
+  enabledSections: AppModuleSectionId[];
+  equipment: EquipmentModel | null;
+  categories: TechnicalCategory[];
+  contents: TrainingContent[];
+  allowedFileNames: string[];
 }
 
 export interface ScopedAppPackage {
@@ -636,12 +726,21 @@ export interface ScopedAppPackage {
   bannerImageUrl?: string;
   selectedContentIds?: string[];
   selectedEquipmentData?: ScopedEquipmentDataSelection;
+  publicationSections?: EquipmentPublicationSections;
+  sectionOrder?: EquipmentPublicationFieldKey[];
   allowedComponentIds?: string[];
   allowedAttachmentIds?: string[];
+  selectedGalleryIds?: string[];
   allowedUserIds?: string[];
   enabledSections?: AppModuleSectionId[];
   externalLinks?: AppExternalLinkItem[];
   version: number;
+  publishedVersion?: number;
+  publishedAt?: string;
+  lastEditedAt?: string;
+  publicationStatus?: PublicationStatus;
+  hasUnpublishedChanges?: boolean;
+  publishedSnapshot?: EquipmentPublishedSnapshot | null;
   published: boolean;
   accessMode: AppAccessMode;
   allowedRoles: Array<UserRole | 'visitor'>;

@@ -171,7 +171,7 @@ export const QrCodeGeneratorStudio: React.FC<QrCodeGeneratorStudioProps> = ({
   }>(() => {
     if (targetKind === 'app' && activeApp) {
       return {
-        url: `${origin}/apps/${encodeURIComponent(activeApp.slug)}`,
+        url: `${origin}/equipment/${encodeURIComponent(activeApp.slug)}`,
         label: activeApp.appName,
         subtitle: `${activeApp.publicationCode ? `${activeApp.publicationCode} · ` : ''}Aplicativo Individual · v${activeApp.version}`,
         isRestricted: activeApp.accessMode !== 'public',
@@ -184,7 +184,7 @@ export const QrCodeGeneratorStudio: React.FC<QrCodeGeneratorStudioProps> = ({
       );
       return {
         url: linkedApp
-          ? `${origin}/apps/${encodeURIComponent(linkedApp.slug)}`
+          ? `${origin}/equipment/${encodeURIComponent(linkedApp.slug)}`
           : `${origin}/?equipment=${encodeURIComponent(activeEquipment.id)}`,
         label: `${activeEquipment.manufacturer} ${activeEquipment.model}`,
         subtitle: linkedApp
@@ -403,7 +403,7 @@ export const QrCodeGeneratorStudio: React.FC<QrCodeGeneratorStudioProps> = ({
                 >
                   {apps.map((app) => (
                     <option key={app.id} value={app.id}>
-                      {app.appName} (/apps/{app.slug})
+                      {app.appName} (/equipment/{app.slug})
                     </option>
                   ))}
                 </select>
@@ -513,7 +513,7 @@ export const QrCodeGeneratorStudio: React.FC<QrCodeGeneratorStudioProps> = ({
                 type="url"
                 value={customUrl}
                 onChange={(e) => setCustomUrl(e.target.value)}
-                placeholder="https://drive.google.com/... ou /apps/ex1200-7"
+                placeholder="https://drive.google.com/... ou /equipment/ex1200-7"
                 className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-[#2A394E] bg-slate-50 dark:bg-[#1B2738] text-sm text-[#101B2D] dark:text-[#E9EDF2]"
               />
             </div>

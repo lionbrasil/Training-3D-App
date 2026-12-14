@@ -1,11 +1,15 @@
 import {
+  ALL_EQUIPMENT_PUBLICATION_FIELDS,
   AppAccessLogEntry,
   AppAccessMode,
   AppExternalLinkItem,
   AppModuleSectionId,
   EquipmentModel,
+  EquipmentPublicationFieldKey,
+  EquipmentPublicationSections,
   EquipmentSpecFieldKey,
   IsolatedAppBundle,
+  PublicationStatus,
   PublicVisitorAppSummary,
   ScopedAppPackage,
   ScopedAppType,
@@ -35,6 +39,125 @@ export const ALL_APP_SECTIONS: AppModuleSectionId[] = [
   'assessments',
   'library',
 ];
+
+export const EQUIPMENT_PUBLICATION_FIELD_META: Array<{
+  key: EquipmentPublicationFieldKey;
+  label: string;
+  hint: string;
+}> = [
+  { key: 'mainImage', label: 'Imagem principal', hint: 'Foto principal cadastrada do equipamento' },
+  { key: 'model3d', label: 'Modelo 3D', hint: 'Arquivos GLB / GLTF / STL / OBJ selecionados' },
+  { key: 'generalInfo', label: 'Informações gerais', hint: 'Descrição técnica e notas operacionais' },
+  { key: 'technicalSpecs', label: 'Especificações técnicas', hint: 'Peso, potência, caçamba/carga e pressão' },
+  { key: 'engine', label: 'Motor', hint: 'Dados reais cadastrados do conjunto motriz' },
+  { key: 'hydraulicSystem', label: 'Sistema hidráulico', hint: 'Bombas, vazão, pressões e circuitos' },
+  { key: 'electricalSystem', label: 'Sistema elétrico', hint: 'Tensão, alternador, chicotes e módulos' },
+  { key: 'coolingSystem', label: 'Sistema de arrefecimento', hint: 'Radiadores, ventilação e fluidos' },
+  { key: 'undercarriage', label: 'Material rodante', hint: 'Esteiras, sapatas, roletes ou chassi' },
+  { key: 'components', label: 'Componentes', hint: 'Peças selecionadas, dados técnicos e anexos' },
+  { key: 'diagrams', label: 'Diagramas', hint: 'Diagramas hidráulicos e elétricos liberados' },
+  { key: 'manuals', label: 'Manuais técnicos', hint: 'Manuais PDF e catálogos selecionados' },
+  { key: 'videos', label: 'Vídeos', hint: 'Vídeos técnicos vinculados ao equipamento' },
+  { key: 'inspectionProcedures', label: 'Procedimentos de inspeção', hint: 'Checklists e rotinas de inspeção' },
+  { key: 'trainingContents', label: 'Conteúdos de treinamento', hint: 'Módulos, falhas, roteiros e conteúdos gerais' },
+  { key: 'externalLinks', label: 'Links externos', hint: 'Links adicionais explicitamente publicados' },
+  { key: 'imageGallery', label: 'Galeria de imagens', hint: 'Fotos de referência e ângulos adicionais' },
+];
+
+export function buildEmptyPublicationSections(): EquipmentPublicationSections {
+  return {
+    mainImage: false,
+    model3d: false,
+    generalInfo: false,
+    technicalSpecs: false,
+    engine: false,
+    hydraulicSystem: false,
+    electricalSystem: false,
+    coolingSystem: false,
+    undercarriage: false,
+    components: false,
+    diagrams: false,
+    manuals: false,
+    videos: false,
+    inspectionProcedures: false,
+    trainingContents: false,
+    externalLinks: false,
+    imageGallery: false,
+  };
+}
+
+export function normalizePublicationSectionsClient(
+  raw?: Partial<EquipmentPublicationSections> | null,
+  legacy?: {
+    selectedEquipmentData?: ScopedEquipmentDataSelection;
+    enabledSections?: AppModuleSectionId[];
+    allowedComponentIds?: string[];
+  }
+): EquipmentPublicationSections {
+  if (raw && typeof raw === 'object') {
+    const out = buildEmptyPublicationSections();
+    for (const k of ALL_EQUIPMENT_PUBLICATION_FIELDS) {
+      out[k] = Boolean(raw[k]);
+    }
+    return out;
+  }
+  const enabled = new Set(legacy?.enabledSections || ALL_APP_SECTIONS);
+  const eqData = legacy?.selectedEquipmentData;
+  return {
+    mainImage: eqData ? eqData.includePhoto : true,
+    model3d: (eqData ? eqData.include3DModel : true) && enabled.has('model3d'),
+    generalInfo: eqData ? eqData.includeDescription : true,
+    technicalSpecs: eqData ? eqData.specFields.length > 0 : true,
+    engine: false,
+    hydraulicSystem: false,
+    electricalSystem: false,
+    coolingSystem: false,
+    undercarriage: false,
+    components: !legacy?.allowedComponentIds || legacy.allowedComponentIds.length > 0,
+    diagrams: enabled.has('diagrams'),
+    manuals: enabled.has('manuals'),
+    videos: enabled.has('videos'),
+    inspectionProcedures: enabled.has('assessments') || enabled.has('trainings'),
+    trainingContents: enabled.has('trainings') || enabled.has('library'),
+    externalLinks: enabled.has('links'),
+    imageGallery: false,
+  };
+}
+
+export function normalizeSectionOrderClient(
+  rawOrder?: EquipmentPublicationFieldKey[] | null
+): EquipmentPublicationFieldKey[] {
+  const valid = new Set<string>(ALL_EQUIPMENT_PUBLICATION_FIELDS);
+  const out: EquipmentPublicationFieldKey[] = [];
+  if (Array.isArray(rawOrder)) {
+    for (const item of rawOrder) {
+      if (valid.has(item) && !out.includes(item)) {
+        out.push(item);
+      }
+    }
+  }
+  for (const k of ALL_EQUIPMENT_PUBLICATION_FIELDS) {
+    if (!out.includes(k)) out.push(k);
+  }
+  return out;
+}
+
+export function deriveAppModuleSectionsFromPublication(
+  pub: EquipmentPublicationSections
+): AppModuleSectionId[] {
+  const out: AppModuleSectionId[] = [];
+  if (pub.model3d) out.push('model3d');
+  if (pub.manuals) out.push('manuals');
+  if (pub.diagrams) out.push('diagrams');
+  if (pub.trainingContents || pub.inspectionProcedures) out.push('trainings');
+  if (pub.videos) out.push('videos');
+  if (pub.externalLinks) out.push('links');
+  if (pub.inspectionProcedures) out.push('assessments');
+  if (pub.manuals || pub.diagrams || pub.trainingContents || pub.videos || pub.inspectionProcedures) {
+    out.push('library');
+  }
+  return out;
+}
 
 const SPEC_CODE_MAP: Record<EquipmentSpecFieldKey, string> = {
   operatingWeight: 'w',
@@ -166,6 +289,16 @@ export function normalizeScopedApp(pkg: Partial<ScopedAppPackage> & { id: string
       ? 'public'
       : pkg.accessMode || 'public';
 
+  const normalizedSections = normalizePublicationSectionsClient(pkg.publicationSections, {
+    selectedEquipmentData: pkg.selectedEquipmentData,
+    enabledSections: pkg.enabledSections,
+    allowedComponentIds: pkg.allowedComponentIds,
+  });
+
+  const resolvedPublished = typeof pkg.published === 'boolean' ? pkg.published : true;
+  const publicationStatus: PublicationStatus =
+    pkg.publicationStatus || (resolvedPublished ? 'published' : 'draft');
+
   return {
     id: pkg.id,
     publicationCode,
@@ -177,7 +310,7 @@ export function normalizeScopedApp(pkg: Partial<ScopedAppPackage> & { id: string
     ownerRole: pkg.ownerRole,
     appName: pkg.appName || targetLabel,
     shortName,
-    subtitle: pkg.subtitle || 'Technical Training Application',
+    subtitle: pkg.subtitle || 'Aplicativo Técnico Individual',
     description: pkg.description || '',
     accentColor: pkg.accentColor || '#F28C28',
     themeColor: pkg.themeColor || '#101B2D',
@@ -185,16 +318,25 @@ export function normalizeScopedApp(pkg: Partial<ScopedAppPackage> & { id: string
     bannerImageUrl: pkg.bannerImageUrl,
     selectedContentIds: pkg.selectedContentIds,
     selectedEquipmentData: pkg.selectedEquipmentData,
+    publicationSections: normalizedSections,
+    sectionOrder: normalizeSectionOrderClient(pkg.sectionOrder),
     allowedComponentIds: pkg.allowedComponentIds,
     allowedAttachmentIds: pkg.allowedAttachmentIds,
+    selectedGalleryIds: pkg.selectedGalleryIds,
     allowedUserIds: pkg.allowedUserIds,
     enabledSections:
       pkg.enabledSections && pkg.enabledSections.length > 0
         ? pkg.enabledSections
-        : ALL_APP_SECTIONS,
+        : deriveAppModuleSectionsFromPublication(normalizedSections),
     externalLinks: Array.isArray(pkg.externalLinks) ? pkg.externalLinks : [],
     version: typeof pkg.version === 'number' && pkg.version > 0 ? pkg.version : 1,
-    published: typeof pkg.published === 'boolean' ? pkg.published : true,
+    publishedVersion: typeof pkg.publishedVersion === 'number' ? pkg.publishedVersion : undefined,
+    publishedAt: pkg.publishedAt,
+    lastEditedAt: pkg.lastEditedAt,
+    publicationStatus,
+    hasUnpublishedChanges: Boolean(pkg.hasUnpublishedChanges),
+    publishedSnapshot: pkg.publishedSnapshot,
+    published: resolvedPublished,
     accessMode: normalizedAccessMode,
     allowedRoles:
       Array.isArray(pkg.allowedRoles) && pkg.allowedRoles.length > 0
@@ -259,7 +401,7 @@ export function buildAppExclusiveUrl(slug: string): string {
     typeof window !== 'undefined' && window.location.origin
       ? window.location.origin
       : 'https://lionmining.training';
-  return `${origin}/apps/${encodeURIComponent(cleanSlug)}`;
+  return `${origin}/equipment/${encodeURIComponent(cleanSlug)}`;
 }
 
 export function buildScopedAppShareUrl(params: {
@@ -347,6 +489,223 @@ export function applyScopedManifestToDocument(params: {
   document.title = params.appName;
 }
 
+function isMeaningfulClientValue(val: unknown): boolean {
+  if (typeof val !== 'string') return false;
+  const trimmed = val.trim();
+  if (!trimmed) return false;
+  return !/^(n[aã]o\s*(informad[oa]|cadastrad[oa])|n\/a|-|none)$/i.test(trimmed);
+}
+
+function contentMatchesPublicationSectionsClient(
+  content: TrainingContent,
+  pubSections: EquipmentPublicationSections
+): boolean {
+  const catId = String(content.categoryId || '').toLowerCase();
+  const catName = String(content.categoryName || '').toLowerCase();
+  const title = String(content.title || '').toLowerCase();
+
+  const isDiagram =
+    catId === 'cat-diagramas' ||
+    /diagrama|esquema|blueprint|schematic/.test(catName) ||
+    /diagrama|esquema|schematic/.test(title);
+  if (isDiagram) return pubSections.diagrams;
+
+  const isManual =
+    catId === 'cat-manuais' || /manual|cat[aá]logo|catalogo/.test(catName);
+  if (isManual) return pubSections.manuals;
+
+  const isInspection =
+    catId === 'cat-inspecao' || /inspe[cç][aã]o|checklist|preventiva/.test(catName);
+  if (isInspection) return pubSections.inspectionProcedures;
+
+  const isVideoOnly =
+    catId === 'cat-videos' ||
+    (Boolean(content.videoUrl) &&
+      !String(content.url || '').trim() &&
+      (!Array.isArray(content.attachments) || content.attachments.length === 0));
+  if (isVideoOnly) return pubSections.videos;
+
+  if (catId === 'cat-hidraulica' || /hidr[aá]ulic/.test(catName)) {
+    return pubSections.hydraulicSystem || pubSections.trainingContents || pubSections.diagrams;
+  }
+  if (catId === 'cat-eletrica' || /el[eé]tric/.test(catName)) {
+    return pubSections.electricalSystem || pubSections.trainingContents || pubSections.diagrams;
+  }
+  if (catId === 'cat-operacao' || catId === 'cat-manutencao' || catId === 'cat-treinamentos') {
+    return pubSections.trainingContents || pubSections.manuals || pubSections.inspectionProcedures;
+  }
+
+  return (
+    pubSections.trainingContents ||
+    pubSections.manuals ||
+    pubSections.diagrams ||
+    pubSections.videos ||
+    pubSections.inspectionProcedures
+  );
+}
+
+export function filterEquipmentByPublicationConfig(
+  rawEq: EquipmentModel | null,
+  pkg: ScopedAppPackage
+): EquipmentModel | null {
+  if (!rawEq) return null;
+  const pubSections = normalizePublicationSectionsClient(pkg.publicationSections, {
+    selectedEquipmentData: pkg.selectedEquipmentData,
+    enabledSections: pkg.enabledSections,
+    allowedComponentIds: pkg.allowedComponentIds,
+  });
+  const eqData = pkg.selectedEquipmentData;
+  const allowedSpecFields = new Set<EquipmentSpecFieldKey>(
+    pubSections.technicalSpecs
+      ? Array.isArray(eqData?.specFields)
+        ? eqData.specFields
+        : ['operatingWeight', 'enginePower', 'bucketOrPayload', 'hydraulicPressure']
+      : []
+  );
+
+  const rawSubs = rawEq.subsystems || {};
+  const nextSubs = {
+    generalInfo:
+      pubSections.generalInfo && isMeaningfulClientValue(rawSubs.generalInfo)
+        ? rawSubs.generalInfo!.trim()
+        : '',
+    engine:
+      pubSections.engine && isMeaningfulClientValue(rawSubs.engine)
+        ? rawSubs.engine!.trim()
+        : '',
+    hydraulicSystem:
+      pubSections.hydraulicSystem && isMeaningfulClientValue(rawSubs.hydraulicSystem)
+        ? rawSubs.hydraulicSystem!.trim()
+        : '',
+    electricalSystem:
+      pubSections.electricalSystem && isMeaningfulClientValue(rawSubs.electricalSystem)
+        ? rawSubs.electricalSystem!.trim()
+        : '',
+    coolingSystem:
+      pubSections.coolingSystem && isMeaningfulClientValue(rawSubs.coolingSystem)
+        ? rawSubs.coolingSystem!.trim()
+        : '',
+    undercarriage:
+      pubSections.undercarriage && isMeaningfulClientValue(rawSubs.undercarriage)
+        ? rawSubs.undercarriage!.trim()
+        : '',
+    inspectionProcedures:
+      pubSections.inspectionProcedures && isMeaningfulClientValue(rawSubs.inspectionProcedures)
+        ? rawSubs.inspectionProcedures!.trim()
+        : '',
+  };
+
+  const selectedGallerySet = Array.isArray(pkg.selectedGalleryIds)
+    ? new Set(pkg.selectedGalleryIds)
+    : null;
+  const nextGallery = pubSections.imageGallery
+    ? (rawEq.galleryImages || []).filter(
+        (img) => !selectedGallerySet || selectedGallerySet.has(img.id)
+      )
+    : [];
+
+  let nextAssets = Array.isArray(rawEq.model3DAssets) ? [...rawEq.model3DAssets] : [];
+  if (!pubSections.model3d || eqData?.include3DModel === false) {
+    nextAssets = [];
+  } else if (Array.isArray(eqData?.selected3DAssetIds)) {
+    const allowedAssetSet = new Set(eqData.selected3DAssetIds);
+    nextAssets = nextAssets.filter((a) => allowedAssetSet.has(a.id));
+  } else {
+    nextAssets = nextAssets.filter((a) => a.id !== 'default-procedural-3d');
+  }
+
+  const allowedComponentIds = Array.isArray(pkg.allowedComponentIds)
+    ? new Set(pkg.allowedComponentIds)
+    : null;
+  const allowedAttachmentIds = Array.isArray(pkg.allowedAttachmentIds)
+    ? new Set(pkg.allowedAttachmentIds)
+    : null;
+
+  let nextTrainingProject = rawEq.trainingProject
+    ? { ...rawEq.trainingProject }
+    : undefined;
+  if (nextTrainingProject) {
+    if (!pubSections.components) {
+      nextTrainingProject.components = {};
+      nextTrainingProject.annotations = [];
+    } else {
+      const nextComps: typeof nextTrainingProject.components = {};
+      for (const [k, comp] of Object.entries(nextTrainingProject.components || {})) {
+        if (!comp) continue;
+        if (
+          allowedComponentIds &&
+          !allowedComponentIds.has(k) &&
+          !allowedComponentIds.has(comp.componentId)
+        ) {
+          continue;
+        }
+        nextComps[k] = {
+          ...comp,
+          inspectionProcedures: pubSections.inspectionProcedures ? comp.inspectionProcedures : '',
+          attachments: allowedAttachmentIds
+            ? (comp.attachments || []).filter((att) => allowedAttachmentIds.has(att.id))
+            : comp.attachments || [],
+        };
+      }
+      nextTrainingProject.components = nextComps;
+      if (allowedAttachmentIds && Array.isArray(nextTrainingProject.annotations)) {
+        nextTrainingProject.annotations = nextTrainingProject.annotations.map((ann) => ({
+          ...ann,
+          attachments: (ann.attachments || []).filter((att) =>
+            allowedAttachmentIds.has(att.id)
+          ),
+        }));
+      }
+    }
+
+    if (!pubSections.trainingContents) {
+      nextTrainingProject.guidedTrainings = [];
+      nextTrainingProject.faultSimulations = [];
+      nextTrainingProject.assessments = [];
+    }
+  }
+
+  return {
+    ...rawEq,
+    image:
+      pubSections.mainImage && eqData?.includePhoto !== false && isMeaningfulClientValue(rawEq.image)
+        ? rawEq.image
+        : '',
+    description:
+      pubSections.generalInfo &&
+      eqData?.includeDescription !== false &&
+      isMeaningfulClientValue(rawEq.description)
+        ? rawEq.description
+        : '',
+    operatingWeight:
+      allowedSpecFields.has('operatingWeight') && isMeaningfulClientValue(rawEq.operatingWeight)
+        ? rawEq.operatingWeight.trim()
+        : '',
+    enginePower:
+      allowedSpecFields.has('enginePower') && isMeaningfulClientValue(rawEq.enginePower)
+        ? rawEq.enginePower.trim()
+        : '',
+    bucketOrPayload:
+      allowedSpecFields.has('bucketOrPayload') && isMeaningfulClientValue(rawEq.bucketOrPayload)
+        ? rawEq.bucketOrPayload.trim()
+        : '',
+    hydraulicPressure:
+      allowedSpecFields.has('hydraulicPressure') &&
+      isMeaningfulClientValue(rawEq.hydraulicPressure)
+        ? rawEq.hydraulicPressure.trim()
+        : '',
+    subsystems: nextSubs,
+    galleryImages: nextGallery,
+    model3DAssets: nextAssets,
+    active3DAssetId: nextAssets.some((a) => a.id === rawEq.active3DAssetId)
+      ? rawEq.active3DAssetId
+      : nextAssets[0]?.id,
+    hideDefaultProceduralModel: nextAssets.length === 0 || !pubSections.model3d,
+    scene3DImages: pubSections.model3d ? rawEq.scene3DImages || [] : [],
+    trainingProject: nextTrainingProject,
+  };
+}
+
 export function autoDiscoverAppResources(params: {
   pkg: ScopedAppPackage;
   equipmentList: EquipmentModel[];
@@ -355,12 +714,17 @@ export function autoDiscoverAppResources(params: {
 }) {
   const { pkg, equipmentList, contents } = params;
   const nonHidden = contents.filter((c) => !c.hidden);
+  const pubSections = normalizePublicationSectionsClient(pkg.publicationSections, {
+    selectedEquipmentData: pkg.selectedEquipmentData,
+    enabledSections: pkg.enabledSections,
+    allowedComponentIds: pkg.allowedComponentIds,
+  });
 
-  let linkedEquipment: EquipmentModel | null = null;
+  let rawLinkedEquipment: EquipmentModel | null = null;
   let allTargetContents: TrainingContent[] = [];
 
   if (pkg.scopeType === 'equipment') {
-    linkedEquipment =
+    rawLinkedEquipment =
       equipmentList.find((e) => e.id === pkg.targetId && !e.hidden) ||
       equipmentList.find(
         (e) =>
@@ -368,9 +732,9 @@ export function autoDiscoverAppResources(params: {
       ) ||
       null;
 
-    if (linkedEquipment) {
-      const m = linkedEquipment.model.trim().toLowerCase();
-      const mfg = linkedEquipment.manufacturer.trim().toLowerCase();
+    if (rawLinkedEquipment) {
+      const m = rawLinkedEquipment.model.trim().toLowerCase();
+      const mfg = rawLinkedEquipment.manufacturer.trim().toLowerCase();
       allTargetContents = nonHidden.filter(
         (c) =>
           c.equipmentModel.trim().toLowerCase() === m &&
@@ -383,7 +747,7 @@ export function autoDiscoverAppResources(params: {
     allTargetContents = nonHidden.filter((c) => c.id === pkg.targetId);
     const first = allTargetContents[0];
     if (first) {
-      linkedEquipment =
+      rawLinkedEquipment =
         equipmentList.find(
           (e) =>
             e.model.trim().toLowerCase() === first.equipmentModel.trim().toLowerCase() &&
@@ -393,66 +757,113 @@ export function autoDiscoverAppResources(params: {
     }
   }
 
+  const linkedEquipment = filterEquipmentByPublicationConfig(rawLinkedEquipment, pkg);
+
   const selectedSet = Array.isArray(pkg.selectedContentIds)
     ? new Set(pkg.selectedContentIds)
+    : pkg.publicationSections
+    ? new Set<string>()
+    : null;
+  const allowedAttachmentSet = Array.isArray(pkg.allowedAttachmentIds)
+    ? new Set(pkg.allowedAttachmentIds)
     : null;
 
-  const scopedContents = selectedSet
-    ? allTargetContents.filter((c) => selectedSet.has(c.id))
-    : allTargetContents;
+  const scopedContents = (
+    selectedSet ? allTargetContents.filter((c) => selectedSet.has(c.id)) : allTargetContents
+  )
+    .filter((c) => contentMatchesPublicationSectionsClient(c, pubSections))
+    .map((c) => ({
+      ...c,
+      videoUrl: pubSections.videos ? c.videoUrl : '',
+      url: pubSections.externalLinks ? c.url : '',
+      attachments: allowedAttachmentSet
+        ? (c.attachments || []).filter((att) => allowedAttachmentSet.has(att.id))
+        : c.attachments || [],
+    }));
 
-  const manuals = scopedContents.filter(
-    (c) =>
-      c.categoryId === 'cat-manuais' ||
-      c.attachments.some((a) => a.kind === 'pdf') ||
-      c.title.toLowerCase().includes('manual')
-  );
+  const manuals = pubSections.manuals
+    ? scopedContents.filter(
+        (c) =>
+          c.categoryId === 'cat-manuais' ||
+          c.attachments.some((a) => a.kind === 'pdf') ||
+          c.title.toLowerCase().includes('manual') ||
+          /manual|cat[aá]logo/.test(c.categoryName.toLowerCase())
+      )
+    : [];
 
-  const diagrams = scopedContents.filter(
-    (c) =>
-      c.categoryId === 'cat-hidraulica' ||
-      c.categoryId === 'cat-eletrica' ||
-      c.title.toLowerCase().includes('diagrama') ||
-      c.title.toLowerCase().includes('esquema') ||
-      c.title.toLowerCase().includes('circuito')
-  );
+  const diagrams = pubSections.diagrams
+    ? scopedContents.filter(
+        (c) =>
+          c.categoryId === 'cat-hidraulica' ||
+          c.categoryId === 'cat-eletrica' ||
+          c.categoryId === 'cat-diagramas' ||
+          c.title.toLowerCase().includes('diagrama') ||
+          c.title.toLowerCase().includes('esquema') ||
+          c.title.toLowerCase().includes('circuito') ||
+          /diagrama|esquema/.test(c.categoryName.toLowerCase())
+      )
+    : [];
 
-  const videos = scopedContents.filter(
-    (c) => c.categoryId === 'cat-videos' || Boolean(c.videoUrl?.trim())
-  );
+  const videos = pubSections.videos
+    ? scopedContents.filter(
+        (c) => c.categoryId === 'cat-videos' || Boolean(c.videoUrl?.trim())
+      )
+    : [];
 
-  const trainings = scopedContents.filter(
-    (c) =>
-      c.categoryId === 'cat-diagnostico' ||
-      c.categoryId === 'cat-inspecao' ||
-      c.categoryId === 'cat-seguranca' ||
-      c.categoryId === 'cat-motores' ||
-      c.title.toLowerCase().includes('treinamento') ||
-      c.title.toLowerCase().includes('manutenção') ||
-      c.title.toLowerCase().includes('operação') ||
-      c.title.toLowerCase().includes('inspeção')
-  );
+  const inspections = pubSections.inspectionProcedures
+    ? scopedContents.filter(
+        (c) =>
+          c.categoryId === 'cat-inspecao' ||
+          /inspe[cç][aã]o|checklist|preventiva/.test(c.categoryName.toLowerCase()) ||
+          c.title.toLowerCase().includes('inspeção') ||
+          c.title.toLowerCase().includes('checklist')
+      )
+    : [];
 
-  const linksFromContents = scopedContents.filter((c) => Boolean(c.url?.trim()));
+  const trainings = pubSections.trainingContents
+    ? scopedContents.filter(
+        (c) =>
+          c.categoryId === 'cat-diagnostico' ||
+          c.categoryId === 'cat-seguranca' ||
+          c.categoryId === 'cat-motores' ||
+          c.categoryId === 'cat-operacao' ||
+          c.categoryId === 'cat-manutencao' ||
+          c.categoryId === 'cat-treinamentos' ||
+          c.title.toLowerCase().includes('treinamento') ||
+          c.title.toLowerCase().includes('manutenção') ||
+          c.title.toLowerCase().includes('operação') ||
+          (!manuals.some((m) => m.id === c.id) &&
+            !diagrams.some((d) => d.id === c.id) &&
+            !videos.some((v) => v.id === c.id) &&
+            !inspections.some((i) => i.id === c.id))
+      )
+    : [];
+
+  const linksFromContents = pubSections.externalLinks
+    ? scopedContents.filter((c) => Boolean(c.url?.trim()))
+    : [];
 
   return {
+    pubSections,
     linkedEquipment,
     allTargetContents,
     scopedContents,
     manuals,
     diagrams,
     videos,
+    inspections,
     trainings,
     linksFromContents,
-    guidedTrainings: linkedEquipment?.trainingProject?.guidedTrainings || [],
-    faultSimulations: linkedEquipment?.trainingProject?.faultSimulations || [],
-    assessments: linkedEquipment?.trainingProject?.assessments || [],
-    model3DAssets: (linkedEquipment?.model3DAssets || []).filter(
-      (a) =>
-        !pkg.selectedEquipmentData?.selected3DAssetIds.length ||
-        a.id === 'default-procedural-3d' ||
-        pkg.selectedEquipmentData.selected3DAssetIds.includes(a.id)
-    ),
+    guidedTrainings: pubSections.trainingContents
+      ? linkedEquipment?.trainingProject?.guidedTrainings || []
+      : [],
+    faultSimulations: pubSections.trainingContents
+      ? linkedEquipment?.trainingProject?.faultSimulations || []
+      : [],
+    assessments: pubSections.trainingContents
+      ? linkedEquipment?.trainingProject?.assessments || []
+      : [],
+    model3DAssets: linkedEquipment?.model3DAssets || [],
   };
 }
 
@@ -474,13 +885,17 @@ export async function createScopedAppPackage(input: {
   bannerImageUrl?: string;
   selectedContentIds?: string[];
   selectedEquipmentData?: ScopedEquipmentDataSelection;
+  publicationSections?: EquipmentPublicationSections;
+  sectionOrder?: EquipmentPublicationFieldKey[];
   allowedComponentIds?: string[];
   allowedAttachmentIds?: string[];
+  selectedGalleryIds?: string[];
   allowedUserIds?: string[];
   enabledSections?: AppModuleSectionId[];
   externalLinks?: AppExternalLinkItem[];
   version?: number;
   published?: boolean;
+  publicationStatus?: PublicationStatus;
   accessMode?: AppAccessMode;
   allowedRoles?: Array<UserRole | 'visitor'>;
   expiresAt?: string;
@@ -504,6 +919,12 @@ export async function createScopedAppPackage(input: {
 
   const qrCodeImage = await generateQrCodeDataUrl(shareUrl);
   const now = new Date().toISOString();
+  const normalizedPubSections = normalizePublicationSectionsClient(input.publicationSections, {
+    selectedEquipmentData: cleanEqData,
+    enabledSections: input.enabledSections,
+    allowedComponentIds: input.allowedComponentIds,
+  });
+  const isPub = typeof input.published === 'boolean' ? input.published : true;
 
   return {
     id: input.existingId || `app-${input.scopeType}-${Date.now()}`,
@@ -515,24 +936,30 @@ export async function createScopedAppPackage(input: {
     ownerId: input.ownerId,
     appName: cleanAppName,
     shortName: cleanShortName,
-    subtitle: input.subtitle?.trim() || 'Technical Training Application',
+    subtitle: input.subtitle?.trim() || 'Aplicativo Técnico Individual',
     description: input.description.trim(),
     accentColor: input.accentColor || '#F28C28',
     themeColor: input.themeColor || '#101B2D',
     iconUrl: input.iconUrl,
-    bannerImageUrl: input.bannerImageUrl || input.iconUrl,
+    bannerImageUrl: normalizedPubSections.mainImage
+      ? (input.bannerImageUrl || input.iconUrl)
+      : '',
     selectedContentIds: cleanIds,
     selectedEquipmentData: cleanEqData,
+    publicationSections: normalizedPubSections,
+    sectionOrder: normalizeSectionOrderClient(input.sectionOrder),
     allowedComponentIds: input.allowedComponentIds,
     allowedAttachmentIds: input.allowedAttachmentIds,
+    selectedGalleryIds: input.selectedGalleryIds,
     allowedUserIds: input.allowedUserIds,
     enabledSections:
       input.enabledSections && input.enabledSections.length > 0
         ? input.enabledSections
-        : ALL_APP_SECTIONS,
+        : deriveAppModuleSectionsFromPublication(normalizedPubSections),
     externalLinks: input.externalLinks || [],
     version: typeof input.version === 'number' && input.version > 0 ? input.version : 1,
-    published: typeof input.published === 'boolean' ? input.published : true,
+    published: isPub,
+    publicationStatus: input.publicationStatus || (isPub ? 'published' : 'draft'),
     accessMode: input.accessMode || 'public',
     allowedRoles:
       input.allowedRoles && input.allowedRoles.length > 0
@@ -628,12 +1055,15 @@ export function markEx1200PrototypeDismissed(appId: string, slug?: string): void
   }
 }
 
-export async function persistAppToServer(pkg: ScopedAppPackage): Promise<ScopedAppPackage> {
+export async function persistAppToServer(
+  pkg: ScopedAppPackage,
+  saveMode: 'draft' | 'publish' = pkg.published ? 'publish' : 'draft'
+): Promise<ScopedAppPackage> {
   const res = await fetch('/api/apps', {
     method: 'POST',
     credentials: 'include',
     headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(pkg),
+    body: JSON.stringify({ ...pkg, saveMode }),
   });
   const data = await parseJsonResponseSafe<{ ok?: boolean; app?: ScopedAppPackage; error?: string }>(
     res,
@@ -641,6 +1071,25 @@ export async function persistAppToServer(pkg: ScopedAppPackage): Promise<ScopedA
   );
   if (!res.ok || !data.app) {
     throw new Error(data.error || `Falha ao salvar aplicativo no servidor (HTTP ${res.status}).`);
+  }
+  return normalizeScopedApp(data.app);
+}
+
+export async function mutateAppPublicationStatus(
+  appId: string,
+  action: 'publish' | 'unpublish' | 'reactivate' | 'revoke'
+): Promise<ScopedAppPackage> {
+  const res = await fetch(`/api/apps/${encodeURIComponent(appId)}/${action}`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+  });
+  const data = await parseJsonResponseSafe<{ ok?: boolean; app?: ScopedAppPackage; error?: string }>(
+    res,
+    'Erro ao alterar estado de publicação do aplicativo.'
+  );
+  if (!res.ok || !data.app) {
+    throw new Error(data.error || `Falha na ação de publicação (HTTP ${res.status}).`);
   }
   return normalizeScopedApp(data.app);
 }
@@ -724,7 +1173,16 @@ export async function fetchAppsFromServer(): Promise<{
 export interface IsolatedAppBundleResponse {
   ok: boolean;
   bundle?: IsolatedAppBundle;
-  code?: 'APP_NOT_FOUND' | 'APP_REVOKED' | 'APP_EXPIRED' | 'SCOPE_VIOLATION' | 'AUTH_REQUIRED' | 'ACCESS_DENIED' | 'ROLE_DENIED' | 'TARGET_NOT_FOUND';
+  code?:
+    | 'APP_NOT_FOUND'
+    | 'APP_DRAFT'
+    | 'APP_REVOKED'
+    | 'APP_EXPIRED'
+    | 'SCOPE_VIOLATION'
+    | 'AUTH_REQUIRED'
+    | 'ACCESS_DENIED'
+    | 'ROLE_DENIED'
+    | 'TARGET_NOT_FOUND';
   appName?: string;
   publicationCode?: string;
   error?: string;
@@ -754,7 +1212,7 @@ export async function fetchIsolatedAppBundle(
     const headers = buildAuthHeaders();
     const qs = query.toString();
     const res = await fetch(
-      `/api/public/apps/${encodeURIComponent(slugOrId)}/bundle${qs ? `?${qs}` : ''}`,
+      `/api/public/equipment/${encodeURIComponent(slugOrId)}${qs ? `?${qs}` : ''}`,
       { credentials: 'include', headers }
     );
     const data = await parseJsonResponseSafe<

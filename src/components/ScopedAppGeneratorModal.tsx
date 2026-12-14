@@ -52,7 +52,10 @@ interface ScopedAppGeneratorModalProps {
   initialTargetId?: string;
   initialSelectedContentIds?: string[];
   initialSelectedEquipmentData?: ScopedEquipmentDataSelection;
-  onSaveApp: (pkg: ScopedAppPackage) => Promise<void> | void;
+  onSaveApp: (
+    pkg: ScopedAppPackage,
+    saveMode?: 'draft' | 'publish'
+  ) => Promise<ScopedAppPackage | void> | void;
   onDeleteApp: (appId: string) => Promise<void> | void;
   onOpenScopedPreview: (pkg: ScopedAppPackage) => void;
   onClose: () => void;

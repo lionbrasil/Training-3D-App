@@ -38,7 +38,6 @@ import {
   AppExternalLinkItem,
   AppModuleSectionId,
   EquipmentModel,
-  EquipmentSpecFieldKey,
   ScopedAppPackage,
   ScopedAppType,
   ScopedEquipmentDataSelection,
@@ -59,6 +58,7 @@ import { generateQrCodeSvg } from '../services/qrService';
 import { HERO_MINING_IMAGE } from '../constants/defaults';
 import { validateSafeUrl, validateUploadedFile } from '../utils/security';
 import { QrCodeGeneratorStudio } from './QrCodeGeneratorStudio';
+import { EquipmentAppConfigurator } from './EquipmentAppConfigurator';
 
 export type AppBuilderSection =
   | 'home'
@@ -83,7 +83,12 @@ interface AppBuilderHubViewProps {
   userRole: UserRole;
   accentColor: string;
   canManageApps: boolean;
-  onSaveApp: (pkg: ScopedAppPackage) => Promise<void>;
+  onSaveApp: (pkg: ScopedAppPackage, saveMode?: 'draft' | 'publish') => Promise<ScopedAppPackage | void>;
+  onMutatePublication?: (
+    appId: string,
+    action: 'publish' | 'unpublish' | 'reactivate' | 'revoke'
+  ) => Promise<void>;
+  onEditEquipment?: (eq: EquipmentModel) => void;
   onDeleteApp: (appId: string) => Promise<void>;
   onLaunchApp: (pkg: ScopedAppPackage, previewMode?: boolean) => void;
   onOpenEquipment: (eq: EquipmentModel) => void;
@@ -112,6 +117,8 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
   canManageApps,
   accentColor,
   onSaveApp,
+  onMutatePublication,
+  onEditEquipment,
   onDeleteApp,
   onLaunchApp,
   onOpenEquipment,
@@ -123,9 +130,12 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
 
   // Apps Filter & Confirmation States
   const [appSearch, setAppSearch] = useState('');
-  const [appStatusFilter, setAppStatusFilter] = useState<'all' | 'published' | 'draft'>('all');
+  const [appStatusFilter, setAppStatusFilter] = useState<
+    'all' | 'published' | 'draft' | 'unpublished' | 'revoked'
+  >('all');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [mutatingAppId, setMutatingAppId] = useState<string | null>(null);
 
   // Create / Edit Form State
   const [editingAppId, setEditingAppId] = useState<string | null>(null);
@@ -539,8 +549,11 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
   const filteredApps = useMemo(() => {
     const q = appSearch.trim().toLowerCase();
     return savedApps.filter((a) => {
-      if (appStatusFilter === 'published' && !a.published) return false;
-      if (appStatusFilter === 'draft' && a.published) return false;
+      const status = a.publicationStatus || (a.published ? 'published' : 'draft');
+      if (appStatusFilter === 'published' && !(a.published && status === 'published')) return false;
+      if (appStatusFilter === 'draft' && status !== 'draft') return false;
+      if (appStatusFilter === 'unpublished' && status !== 'unpublished') return false;
+      if (appStatusFilter === 'revoked' && status !== 'revoked') return false;
       if (!q) return true;
       return `${a.appName} ${a.shortName} ${a.slug} ${a.targetLabel}`
         .toLowerCase()
@@ -601,7 +614,7 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
     },
     {
       id: 'apps',
-      title: 'Aplicativos Gerados',
+      title: 'Meus Aplicativos Publicados',
       subtitle: `${savedApps.length} aplicativo(s) no catálogo`,
       icon: Smartphone,
       tileGradient: 'from-[#F28C28] to-orange-600',
@@ -630,7 +643,7 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
     {
       id: 'links',
       title: 'Gerar Link de Acesso',
-      subtitle: 'URLs exclusivas /apps/:nome',
+      subtitle: 'URLs exclusivas /equipment/:nome',
       icon: Link2,
       tileGradient: 'from-amber-600 to-yellow-600',
     },
@@ -802,7 +815,7 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
                         <h3 className="font-display font-bold text-sm truncate">{pkg.appName}</h3>
                         <p className="text-[11px] font-mono text-slate-500 dark:text-[#9FB0C7] truncate">
                           {pkg.publicationCode ? `${pkg.publicationCode} · ` : ''}
-                          /apps/{pkg.slug} · v{pkg.version} · {pkg.accessCount || 0} acesso(s)
+                          /equipment/{pkg.slug} · v{pkg.publishedVersion || pkg.version} · {pkg.accessCount || 0} acesso(s)
                         </p>
                       </div>
                     </div>
@@ -849,7 +862,78 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
       )}
 
       {/* SECTION: CREATE / EDIT APP */}
-      {section === 'create' && (
+      {section === 'create' && scopeType === 'equipment' && (
+        <div className="space-y-4">
+          {!editingAppId && (
+            <div className="flex flex-wrap items-center gap-2">
+              {[
+                { id: 'equipment', label: 'Por Equipamento (Configurar Publicação)' },
+                { id: 'category', label: 'Por Categoria' },
+                { id: 'content', label: 'Conteúdo Único' },
+              ].map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    const t = opt.id as ScopedAppType;
+                    const firstId =
+                      t === 'equipment'
+                        ? equipmentList[0]?.id || ''
+                        : t === 'category'
+                        ? categories[0]?.id || ''
+                        : nonHiddenContents[0]?.id || '';
+                    loadTargetDefaults(t, firstId);
+                  }}
+                  className={`min-h-[40px] px-3.5 rounded-xl border text-xs font-bold cursor-pointer ${
+                    scopeType === opt.id
+                      ? 'bg-[#101B2D] text-[#F28C28] border-[#101B2D]'
+                      : 'bg-white dark:bg-[#131E2E] border-slate-200 dark:border-[#2A394E]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          )}
+          <EquipmentAppConfigurator
+            key={editingAppId || targetId || 'new-eq-app'}
+            equipmentList={equipmentList}
+            contents={contents}
+            existingApp={editingAppId ? savedApps.find((a) => a.id === editingAppId) || null : null}
+            initialEquipmentId={targetId}
+            savedAppsCount={savedApps.length}
+            userName={userName}
+            accentColor={accentColor}
+            onSaveDraft={async (pkg) => {
+              const saved = await onSaveApp(pkg, 'draft');
+              onNotify(`Rascunho "${pkg.appName}" salvo! O link público anterior não foi alterado.`, 'success');
+              setSection('apps');
+              return saved;
+            }}
+            onPublishApp={async (pkg) => {
+              const saved = await onSaveApp(pkg, 'publish');
+              onNotify(`Aplicativo "${pkg.appName}" publicado no link /equipment/${pkg.slug}!`, 'success');
+              setSection('apps');
+              return saved;
+            }}
+            onUnpublishApp={
+              onMutatePublication
+                ? async (appId) => {
+                    await onMutatePublication(appId, 'unpublish');
+                    onNotify('Aplicativo despublicado. Link bloqueado para clientes.', 'info');
+                    setSection('apps');
+                  }
+                : undefined
+            }
+            onPreviewClient={(pkg) => onLaunchApp(pkg, true)}
+            onEditEquipment={onEditEquipment}
+            onNotify={onNotify}
+            onCancel={() => setSection('apps')}
+          />
+        </div>
+      )}
+
+      {section === 'create' && scopeType !== 'equipment' && (
         <form onSubmit={handleSaveNewOrEditedApp} className="space-y-5">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
             {/* Left Builder Form */}
@@ -891,9 +975,7 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
 
                 <div>
                   <label className="text-xs font-bold block mb-1.5">
-                    {scopeType === 'equipment'
-                      ? 'Equipamento da Frota'
-                      : scopeType === 'category'
+                    {scopeType === 'category'
                       ? 'Categoria Técnica'
                       : 'Treinamento / Manual da Biblioteca'}
                   </label>
@@ -902,24 +984,17 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
                     onChange={(e) => loadTargetDefaults(scopeType, e.target.value)}
                     className="w-full min-h-[44px] px-3 rounded-xl border border-slate-200 dark:border-[#2A394E] bg-slate-50 dark:bg-[#1B2738] text-sm"
                   >
-                    {scopeType === 'equipment' &&
-                      equipmentList.map((eq) => (
-                        <option key={eq.id} value={eq.id}>
-                          {eq.manufacturer} {eq.model} ({eq.category})
-                        </option>
-                      ))}
-                    {scopeType === 'category' &&
-                      categories.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.name}
-                        </option>
-                      ))}
-                    {scopeType === 'content' &&
-                      nonHiddenContents.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.equipmentModel} — {c.title}
-                        </option>
-                      ))}
+                    {scopeType === 'category'
+                      ? categories.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name}
+                          </option>
+                        ))
+                      : nonHiddenContents.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.equipmentModel} — {c.title}
+                          </option>
+                        ))}
                   </select>
                 </div>
               </div>
@@ -956,7 +1031,7 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
                   </div>
                   <div>
                     <label className="text-xs font-bold block mb-1">
-                      Slug da URL Exclusiva (/apps/{slugifyAppName(slug || shortName)})
+                      Slug da URL Exclusiva (/equipment/{slugifyAppName(slug || shortName)})
                     </label>
                     <input
                       type="text"
@@ -1055,47 +1130,6 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
                     })}
                   </div>
                 </div>
-
-                {scopeType === 'equipment' && targetEquipment && (
-                  <div className="pt-3 border-t border-slate-100 dark:border-[#202A36] space-y-2">
-                    <span className="text-xs font-bold text-slate-600 dark:text-[#9FB0C7] block">
-                      Dados Técnicos e Modelos 3D de {targetEquipment.model}:
-                    </span>
-                    <div className="flex flex-wrap gap-2">
-                      {(
-                        [
-                          ['operatingWeight', 'Peso Operacional'],
-                          ['enginePower', 'Potência Motor'],
-                          ['bucketOrPayload', 'Caçamba / Carga'],
-                          ['hydraulicPressure', 'Pressão Hidráulica'],
-                        ] as Array<[EquipmentSpecFieldKey, string]>
-                      ).map(([fieldKey, label]) => {
-                        const checked = selectedEquipmentData.specFields.includes(fieldKey);
-                        return (
-                          <label
-                            key={fieldKey}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-[#1B2738] border border-slate-200 dark:border-[#2A394E] text-xs cursor-pointer"
-                          >
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={(e) => {
-                                setSelectedEquipmentData((prev) => ({
-                                  ...prev,
-                                  specFields: e.target.checked
-                                    ? [...prev.specFields, fieldKey]
-                                    : prev.specFields.filter((f) => f !== fieldKey),
-                                }));
-                              }}
-                              className="accent-[#F28C28]"
-                            />
-                            {label}
-                          </label>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
 
                 <div className="pt-3 border-t border-slate-100 dark:border-[#202A36] space-y-2">
                   <div className="flex items-center justify-between">
@@ -1375,7 +1409,7 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
                 type="search"
                 value={appSearch}
                 onChange={(e) => setAppSearch(e.target.value)}
-                placeholder="Buscar por nome, equipamento ou slug..."
+                placeholder="Buscar por nome, modelo ou /equipment/..."
                 className="w-full min-h-[42px] pl-9 pr-3 rounded-xl border border-slate-200 dark:border-[#2A394E] bg-slate-50 dark:bg-[#1B2738] text-xs"
               />
             </div>
@@ -1385,11 +1419,19 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
                 { id: 'all', label: `Todos (${savedApps.length})` },
                 {
                   id: 'published',
-                  label: `Ativos (${savedApps.filter((a) => a.published).length})`,
+                  label: `Publicados (${savedApps.filter((a) => a.published && (a.publicationStatus || 'published') === 'published').length})`,
                 },
                 {
                   id: 'draft',
-                  label: `Desativados (${savedApps.filter((a) => !a.published).length})`,
+                  label: `Rascunhos (${savedApps.filter((a) => (a.publicationStatus || (a.published ? 'published' : 'draft')) === 'draft').length})`,
+                },
+                {
+                  id: 'unpublished',
+                  label: `Despublicados (${savedApps.filter((a) => a.publicationStatus === 'unpublished').length})`,
+                },
+                {
+                  id: 'revoked',
+                  label: `Revogados (${savedApps.filter((a) => a.publicationStatus === 'revoked').length})`,
                 },
               ].map((f) => (
                 <button
@@ -1413,189 +1455,259 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
               <p className="text-sm font-semibold">Nenhum aplicativo encontrado.</p>
               <button
                 type="button"
-                onClick={() => setSection('create')}
+                onClick={() => {
+                  if (equipmentList[0]) loadTargetDefaults('equipment', equipmentList[0].id);
+                  setSection('create');
+                }}
                 className="min-h-[44px] px-4 rounded-xl bg-[#F28C28] text-[#101B2D] text-xs font-bold cursor-pointer"
               >
-                Criar Primeiro Aplicativo
+                Configurar Primeiro Aplicativo
               </button>
             </div>
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              {filteredApps.map((pkg) => (
-                <div
-                  key={pkg.id}
-                  className="bg-white dark:bg-[#131E2E] rounded-2xl border border-slate-200 dark:border-[#2A394E] p-4 sm:p-5 space-y-4"
-                >
-                  <div className="flex items-start gap-3.5">
-                    <img
-                      src={pkg.bannerImageUrl || pkg.iconUrl || HERO_MINING_IMAGE}
-                      alt={pkg.appName}
-                      referrerPolicy="no-referrer"
-                      onError={(e) => {
-                        const img = e.currentTarget as HTMLImageElement;
-                        if (img.src !== HERO_MINING_IMAGE) img.src = HERO_MINING_IMAGE;
-                      }}
-                      className="w-16 h-16 rounded-2xl object-cover bg-[#101B2D] shrink-0"
-                    />
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <h3 className="font-display font-bold text-base truncate">
-                          {pkg.appName}
-                        </h3>
-                        <span
-                          className={`text-[11px] font-bold ${
-                            pkg.published
-                              ? 'text-emerald-600 dark:text-emerald-400'
-                              : 'text-amber-600 dark:text-amber-400'
-                          }`}
-                        >
-                          {pkg.published ? 'Publicado' : 'Desativado'}
-                        </span>
+              {filteredApps.map((pkg) => {
+                const pubStatus = pkg.publicationStatus || (pkg.published ? 'published' : 'draft');
+                const isLive = pkg.published && pubStatus === 'published';
+                const statusLabel = isLive
+                  ? 'Publicado'
+                  : pubStatus === 'revoked'
+                  ? 'Revogado'
+                  : pubStatus === 'unpublished'
+                  ? 'Despublicado'
+                  : 'Rascunho';
+                const statusClass = isLive
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : pubStatus === 'revoked'
+                  ? 'text-red-600 dark:text-red-400'
+                  : pubStatus === 'unpublished'
+                  ? 'text-amber-600 dark:text-amber-400'
+                  : 'text-slate-500 dark:text-slate-400';
+
+                const publishedSectionsCount = pkg.publicationSections
+                  ? Object.values(pkg.publicationSections).filter(Boolean).length
+                  : (pkg.enabledSections?.length || 0);
+                const publishedContentsCount = pkg.selectedContentIds?.length ?? 0;
+
+                return (
+                  <div
+                    key={pkg.id}
+                    className="bg-white dark:bg-[#131E2E] rounded-2xl border border-slate-200 dark:border-[#2A394E] p-4 sm:p-5 space-y-4"
+                  >
+                    <div className="flex items-start gap-3.5">
+                      {pkg.bannerImageUrl || pkg.iconUrl ? (
+                        <img
+                          src={pkg.bannerImageUrl || pkg.iconUrl}
+                          alt={pkg.appName}
+                          referrerPolicy="no-referrer"
+                          className="w-16 h-16 rounded-2xl object-cover bg-[#101B2D] shrink-0"
+                        />
+                      ) : (
+                        <div className="w-16 h-16 rounded-2xl bg-[#101B2D] flex items-center justify-center shrink-0">
+                          <Truck className="w-7 h-7 text-[#F28C28]" />
+                        </div>
+                      )}
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <h3 className="font-display font-bold text-base truncate">
+                            {pkg.appName}
+                          </h3>
+                          <span className={`text-xs font-bold tabular-nums ${statusClass}`}>
+                            {statusLabel}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-500 dark:text-[#9FB0C7] truncate">
+                          Modelo: <strong className="text-[#101B2D] dark:text-[#E9EDF2]">{pkg.targetLabel}</strong> · Atualizado em{' '}
+                          {new Date(pkg.updatedAt).toLocaleString('pt-BR')}
+                        </p>
+                        <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-[#9FB0C7]">
+                          {pkg.publicationCode ? `${pkg.publicationCode} · ` : ''}v
+                          {pkg.publishedVersion || pkg.version} · {publishedSectionsCount} seção(ões) ·{' '}
+                          {publishedContentsCount} item(ns) · {pkg.accessCount || 0} acesso(s)
+                        </p>
                       </div>
-                      <p className="text-xs text-slate-500 dark:text-[#9FB0C7] truncate">
-                        Destino: {pkg.targetLabel} · Criado em{' '}
-                        {new Date(pkg.createdAt).toLocaleDateString('pt-BR')}
-                      </p>
-                      <p className="text-[11px] font-mono text-slate-500 dark:text-[#9FB0C7]">
-                        {pkg.publicationCode ? `${pkg.publicationCode} · ` : ''}v{pkg.version} ·{' '}
-                        {pkg.accessCount || 0} acessos ·{' '}
-                        {pkg.accessMode === 'public'
-                          ? 'QR Aberto'
-                          : pkg.accessMode === 'authenticated'
-                          ? 'Autenticado'
-                          : 'Privado'}
-                      </p>
+                      {pkg.qrCodeImage && (
+                        <img
+                          src={pkg.qrCodeImage}
+                          alt={`QR ${pkg.shortName}`}
+                          className="w-16 h-16 rounded-lg bg-white p-1 border border-slate-200 shrink-0 hidden sm:block"
+                        />
+                      )}
                     </div>
-                    {pkg.qrCodeImage && (
-                      <img
-                        src={pkg.qrCodeImage}
-                        alt={`QR ${pkg.shortName}`}
-                        className="w-16 h-16 rounded-lg bg-white p-1 border border-slate-200 shrink-0 hidden sm:block"
-                      />
-                    )}
-                  </div>
 
-                  <div className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1B2738] font-mono text-[11px] text-slate-600 dark:text-[#9FB0C7] truncate">
-                    {pkg.shareUrl}
-                  </div>
+                    <div className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#1B2738] font-mono text-[11px] text-slate-600 dark:text-[#9FB0C7] truncate">
+                      {pkg.shareUrl}
+                    </div>
 
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={() => onLaunchApp(pkg, false)}
-                      className="min-h-[38px] px-3 rounded-xl bg-[#F28C28] hover:bg-[#e07d1d] text-[#101B2D] text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      Abrir
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onLaunchApp(pkg, true)}
-                      className="min-h-[38px] px-3 rounded-xl bg-[#101B2D] text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <Eye className="w-3.5 h-3.5 text-[#F28C28]" />
-                      Visualizar
-                    </button>
-                    {canManageApps && (
+                    <div className="flex flex-wrap gap-2">
                       <button
                         type="button"
-                        onClick={() => openEditorForApp(pkg)}
+                        onClick={() => onLaunchApp(pkg, false)}
+                        disabled={!isLive}
+                        className="min-h-[38px] px-3 rounded-xl bg-[#F28C28] hover:bg-[#e07d1d] text-[#101B2D] text-xs font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-45"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        Abrir aplicativo
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onLaunchApp(pkg, true)}
+                        className="min-h-[38px] px-3 rounded-xl bg-[#101B2D] text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Eye className="w-3.5 h-3.5 text-[#F28C28]" />
+                        Visualizar como cliente
+                      </button>
+                      {canManageApps && (
+                        <button
+                          type="button"
+                          onClick={() => openEditorForApp(pkg)}
+                          className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-[#2A394E] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                          Configurar
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleCopyUrl(pkg.id, pkg.shareUrl)}
                         className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-[#2A394E] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
                       >
-                        <Edit3 className="w-3.5 h-3.5" />
-                        Editar
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => handleCopyUrl(pkg.id, pkg.shareUrl)}
-                      className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-[#2A394E] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      {copiedId === pkg.id ? (
-                        <Check className="w-3.5 h-3.5 text-emerald-500" />
-                      ) : (
-                        <Copy className="w-3.5 h-3.5" />
-                      )}
-                      Copiar Link
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDownloadAppQrPng(pkg)}
-                      className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-[#2A394E] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      QR PNG
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDownloadAppQrSvg(pkg)}
-                      className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-[#2A394E] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      QR SVG
-                    </button>
-                    {canManageApps && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => handleSyncAppContents(pkg)}
-                          className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-[#2A394E] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
-                        >
-                          <RefreshCw className="w-3.5 h-3.5 text-teal-500" />
-                          Atualizar Conteúdo
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDuplicateApp(pkg)}
-                          className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-[#2A394E] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
-                        >
-                          <CopyPlus className="w-3.5 h-3.5" />
-                          Duplicar
-                        </button>
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            const updated = { ...pkg, published: !pkg.published };
-                            await onSaveApp(updated);
-                            onNotify(
-                              updated.published
-                                ? `Aplicativo "${pkg.shortName}" ativado.`
-                                : `Aplicativo "${pkg.shortName}" desativado.`,
-                              'info'
-                            );
-                          }}
-                          className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-[#2A394E] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
-                        >
-                          <Power className="w-3.5 h-3.5" />
-                          {pkg.published ? 'Desativar' : 'Ativar'}
-                        </button>
-                        {confirmDeleteId === pkg.id ? (
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              await onDeleteApp(pkg.id);
-                              setConfirmDeleteId(null);
-                              onNotify('Aplicativo excluído.', 'info');
-                            }}
-                            className="min-h-[38px] px-3 rounded-xl bg-red-600 text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
-                          >
-                            Confirmar Exclusão
-                          </button>
+                        {copiedId === pkg.id ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-500" />
                         ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        Copiar link
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setQrInitialAppId(pkg.id);
+                          setSection('qr');
+                        }}
+                        className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-[#2A394E] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <QrCode className="w-3.5 h-3.5 text-[#F28C28]" />
+                        Gerar link / QR
+                      </button>
+                      {canManageApps && onMutatePublication && (
+                        <>
                           <button
                             type="button"
-                            onClick={() => setConfirmDeleteId(pkg.id)}
-                            className="min-h-[38px] px-3 rounded-xl border border-red-200 dark:border-red-900/50 text-red-600 dark:text-red-400 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            disabled={mutatingAppId === pkg.id}
+                            onClick={async () => {
+                              setMutatingAppId(pkg.id);
+                              try {
+                                await onMutatePublication(pkg.id, 'publish');
+                                onNotify(`Publicação de "${pkg.appName}" atualizada!`, 'success');
+                              } finally {
+                                setMutatingAppId(null);
+                              }
+                            }}
+                            className="min-h-[38px] px-3 rounded-xl border border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-400 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            Excluir
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            {isLive ? 'Atualizar publicação' : 'Publicar'}
                           </button>
-                        )}
-                      </>
-                    )}
+
+                          {isLive ? (
+                            <button
+                              type="button"
+                              disabled={mutatingAppId === pkg.id}
+                              onClick={async () => {
+                                setMutatingAppId(pkg.id);
+                                try {
+                                  await onMutatePublication(pkg.id, 'unpublish');
+                                  onNotify(`Aplicativo "${pkg.appName}" despublicado.`, 'info');
+                                } finally {
+                                  setMutatingAppId(null);
+                                }
+                              }}
+                              className="min-h-[38px] px-3 rounded-xl border border-amber-300 dark:border-amber-700 text-amber-700 dark:text-amber-400 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Power className="w-3.5 h-3.5" />
+                              Despublicar
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={mutatingAppId === pkg.id}
+                              onClick={async () => {
+                                setMutatingAppId(pkg.id);
+                                try {
+                                  await onMutatePublication(pkg.id, 'reactivate');
+                                  onNotify(`Link de "${pkg.appName}" reativado!`, 'success');
+                                } finally {
+                                  setMutatingAppId(null);
+                                }
+                              }}
+                              className="min-h-[38px] px-3 rounded-xl border border-sky-300 dark:border-sky-700 text-sky-700 dark:text-sky-400 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Globe className="w-3.5 h-3.5" />
+                              Reativar link
+                            </button>
+                          )}
+
+                          {pubStatus !== 'revoked' && (
+                            <button
+                              type="button"
+                              disabled={mutatingAppId === pkg.id}
+                              onClick={async () => {
+                                setMutatingAppId(pkg.id);
+                                try {
+                                  await onMutatePublication(pkg.id, 'revoke');
+                                  onNotify(`Link de "${pkg.appName}" revogado.`, 'info');
+                                } finally {
+                                  setMutatingAppId(null);
+                                }
+                              }}
+                              className="min-h-[38px] px-3 rounded-xl border border-red-200 dark:border-red-900/50 text-red-600 dark:text-red-400 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Lock className="w-3.5 h-3.5" />
+                              Revogar link
+                            </button>
+                          )}
+                        </>
+                      )}
+
+                      {canManageApps && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleDuplicateApp(pkg)}
+                            className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-[#2A394E] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <CopyPlus className="w-3.5 h-3.5" />
+                            Duplicar
+                          </button>
+                          {confirmDeleteId === pkg.id ? (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await onDeleteApp(pkg.id);
+                                setConfirmDeleteId(null);
+                                onNotify('Aplicativo excluído.', 'info');
+                              }}
+                              className="min-h-[38px] px-3 rounded-xl bg-red-600 text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              Confirmar Exclusão
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(pkg.id)}
+                              className="min-h-[38px] px-3 rounded-xl border border-red-200 dark:border-red-900/50 text-red-600 dark:text-red-400 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              Excluir
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -1723,7 +1835,7 @@ export const AppBuilderHubView: React.FC<AppBuilderHubViewProps> = ({
       {section === 'links' && (
         <div className="bg-white dark:bg-[#131E2E] rounded-2xl border border-slate-200 dark:border-[#2A394E] p-5 space-y-4">
           <h2 className="font-display font-bold text-lg">
-            Links Exclusivos de Acesso (/apps/:slug)
+            Links Exclusivos de Acesso (/equipment/:slug)
           </h2>
           <p className="text-xs text-slate-500 dark:text-[#9FB0C7]">
             Cada aplicativo possui um endereço único e funcional no navegador e ao escanear o QR Code.
